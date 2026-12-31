@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+*.bin binary
+*.f16 binary
+*.gz binary
+*.ico binary
+*.jpg binary
+*.png binary
+*.rgb binary
+*.rgba binary
+*.ttf binary
+*.yuv binary
+*.zip binary

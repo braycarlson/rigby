@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rigby
+Comment=Background effects for your camera and noise removal for your microphone
+Keywords=camera;webcam;background;blur;microphone;noise;
+Exec=rigby
+Icon=rigby
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=rigby

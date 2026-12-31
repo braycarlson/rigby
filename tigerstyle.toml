@@ -1,0 +1,9 @@
+select = ["ALL"]
+ignore = ["TS046"]
+
+[extend-per-file-ignores]
+"src/audio/voice.zig" = ["TS025"]
+"src/engine/kernels.zig" = ["TS005"]
+"src/platform.zig" = ["TS035"]
+"tools/*.py" = ["TS004", "TS016"]
+"tools/test_runner.zig" = ["TS005"]
