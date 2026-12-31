@@ -1,10 +1,12 @@
 const std = @import("std");
 
+const platform = @import("../platform.zig");
 const zip = @import("zip.zig");
 
 const Allocator = std.mem.Allocator;
 const File = std.Io.File;
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 
 const Checkpoint = @This();
 
@@ -953,7 +955,7 @@ pub fn parse(checkpoint: *Checkpoint, bytes: []const u8) Error!void {
 }
 
 pub fn parse_file(checkpoint: *Checkpoint, file: File, io: std.Io, buffer: []u8) Error!void {
-    assert(file.handle >= 0);
+    assert(descriptor_valid(file.handle));
     assert(buffer.len >= file_buffer_bytes_min);
 
     checkpoint.name_used = 0;

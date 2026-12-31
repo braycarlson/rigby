@@ -3,10 +3,13 @@ const std = @import("std");
 const platform = @import("platform.zig");
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.child);
 
 const Child = std.process.Child;
 const Native = platform.Native;
+
+pub const SpawnError = platform.interface.PlatformError || std.process.SpawnError;
 
 pub const Supervision = struct {
     name: []const u8,
@@ -14,6 +17,7 @@ pub const Supervision = struct {
     waiter: *Native.Waiter,
 };
 
+const arguments_max: u32 = 4;
 const wait_rounds_max: u32 = 1 << 20;
 
 pub fn run(
@@ -22,11 +26,11 @@ pub fn run(
     supervision: *const Supervision,
 ) ?Child.Term {
     assert(argv.len > 0);
-    assert(supervision.waiter.descriptor >= 0);
+    assert(descriptor_valid(supervision.waiter.descriptor));
 
     const name = supervision.name;
 
-    var child = std.process.spawn(io, .{
+    var child = spawn(io, &.{
         .argv = argv,
         .stderr = .inherit,
         .stdin = .inherit,
@@ -61,6 +65,22 @@ pub fn run(
     return term;
 }
 
+pub fn spawn(io: std.Io, options: *const std.process.SpawnOptions) SpawnError!Child {
+    assert(options.argv.len > 0);
+    assert(options.argv.len <= arguments_max);
+
+    const count = options.argv.len;
+    var argv: [arguments_max][]const u8 = undefined;
+    var buffer: platform.interface.ProgramBuffer = undefined;
+    var resolved = options.*;
+
+    argv[0] = try Native.program_resolve(options.argv[0], &buffer);
+    @memcpy(argv[1..count], options.argv[1..]);
+    resolved.argv = argv[0..count];
+
+    return std.process.spawn(io, resolved);
+}
+
 pub fn reap(child: *Child, io: std.Io) Child.WaitError!Child.Term {
     const term = try child.wait(io);
 
@@ -71,7 +91,7 @@ pub fn reap(child: *Child, io: std.Io) Child.WaitError!Child.Term {
 }
 
 fn wait(descriptor: platform.interface.Descriptor, supervision: *const Supervision) bool {
-    assert(descriptor >= 0);
+    assert(descriptor_valid(descriptor));
     assert(supervision.name.len > 0);
 
     const options: platform.interface.Wait = .{ .descriptor = descriptor, .timeout_ms = -1 };

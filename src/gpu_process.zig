@@ -10,6 +10,8 @@ const platform = @import("platform.zig");
 const Allocator = std.mem.Allocator;
 const Shared = platform.Native.Shared;
 const assert = std.debug.assert;
+const descriptor_decode = platform.interface.descriptor_decode;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.gpu);
 
 const GPUProcess = @This();
@@ -35,7 +37,7 @@ pub const Path = bounded.BufferType(path_bytes_max);
 
 pub const Start = struct {
     depth: Path,
-    descriptor: i32,
+    descriptor: u64,
     height: u32,
     model: Path,
     portrait: Path,
@@ -123,19 +125,20 @@ pub const Layout = struct {
 const Server = struct {
     device: engine.Device,
     layout: Layout,
+    locked: bool,
     matting: engine.Matting,
     shared: Shared,
     timer: engine.Device.Timer,
 
     fn init(server: *Server, allocator: Allocator, io: std.Io, start_message: *const Start) !void {
-        assert(start_message.descriptor >= 0);
+        assert(start_message.height > 0);
         assert(start_message.width % 2 == 0);
 
         server.layout = .of(.{ .height = start_message.height, .width = start_message.width });
 
         if (server.layout.size() != start_message.size) return error.LayoutMismatch;
 
-        try server.shared.open(start_message.descriptor, start_message.size);
+        try server.shared.open(descriptor_decode(start_message.descriptor), start_message.size);
         errdefer server.shared.deinit();
 
         const directory = std.Io.Dir.cwd();
@@ -191,8 +194,8 @@ const Server = struct {
 
         try server.device.states_reset(&server.matting);
         server.matting.weights_release(allocator);
-        try server.device.host_register(server.frames_memory());
-        errdefer server.device.host_unregister(server.frames_memory());
+        server.locked = server.frames_lock();
+        errdefer server.frames_unlock();
 
         server.timer = try server.device.timer_create();
     }
@@ -202,7 +205,7 @@ const Server = struct {
         assert(server.matting.activation_size > 0);
 
         server.device.timer_destroy(server.timer);
-        server.device.host_unregister(server.frames_memory());
+        server.frames_unlock();
         server.device.deinit(allocator);
         server.matting.deinit(allocator);
         server.shared.deinit();
@@ -282,6 +285,28 @@ const Server = struct {
         try server.device.write(image, values);
         try server.device.run(operations[spans.source.first..][0..spans.source.count]);
         try server.device.synchronize();
+    }
+
+    fn frames_lock(server: *const Server) bool {
+        assert(server.shared.memory.len == server.layout.size());
+
+        server.device.host_register(server.frames_memory()) catch |err| {
+            log.warn("the driver did not page-lock the frame memory: {t}", .{err});
+
+            return false;
+        };
+
+        return true;
+    }
+
+    fn frames_unlock(server: *Server) void {
+        assert(server.shared.memory.len == server.layout.size());
+
+        if (server.locked) server.device.host_unregister(server.frames_memory());
+
+        server.locked = false;
+
+        assert(!server.locked);
     }
 
     fn frames_memory(server: *const Server) []u8 {
@@ -425,7 +450,7 @@ pub fn init(gpu: *GPUProcess, options: *const Options) Error!void {
     const message: ToGPU = .{
         .start = .{
             .depth = depth,
-            .descriptor = gpu.shared.descriptor,
+            .descriptor = platform.interface.descriptor_encode(gpu.shared.descriptor),
             .height = options.height,
             .model = model,
             .portrait = portrait,
@@ -440,7 +465,7 @@ pub fn init(gpu: *GPUProcess, options: *const Options) Error!void {
 }
 
 fn spawn(gpu: *GPUProcess, io: std.Io, program: []const u8) Error!void {
-    assert(gpu.shared.descriptor >= 0);
+    assert(descriptor_valid(gpu.shared.descriptor));
     assert(program.len > 0);
 
     const argv = [_][]const u8{ program, argument };
@@ -450,7 +475,7 @@ fn spawn(gpu: *GPUProcess, io: std.Io, program: []const u8) Error!void {
         .handle = gpu.shared.descriptor,
     };
 
-    gpu.child = std.process.spawn(io, .{
+    gpu.child = child_module.spawn(io, &.{
         .argv = &argv,
         .inherit_files = &.{shared_file},
         .stderr = .inherit,
@@ -463,7 +488,7 @@ fn spawn(gpu: *GPUProcess, io: std.Io, program: []const u8) Error!void {
 }
 
 pub fn deinit(gpu: *GPUProcess, io: std.Io) void {
-    assert(gpu.shared.descriptor >= 0);
+    assert(descriptor_valid(gpu.shared.descriptor));
     assert(gpu.layout.frame_bytes > 0);
 
     gpu.reap(io);
@@ -609,8 +634,8 @@ pub fn child_id(gpu: *const GPUProcess) i32 {
     assert(gpu.child.stdin != null);
     assert(gpu.layout.frame_bytes > 0);
 
-    const id = gpu.child.id orelse return 0;
-    const result: i32 = @intCast(id);
+    const child = gpu.child.id orelse return 0;
+    const result = platform.Native.process_id(child);
 
     assert(result > 0);
 

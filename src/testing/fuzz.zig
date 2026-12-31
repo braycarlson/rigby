@@ -1,6 +1,9 @@
 const std = @import("std");
 
+const platform = @import("../platform.zig");
+
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 
 pub const Arguments = struct {
     seed: u64,
@@ -220,7 +223,7 @@ pub const ScratchFileError = std.Io.Dir.CreateDirPathOpenError ||
     std.Io.Dir.DeleteFileError;
 
 pub fn scratch_file_write(io: std.Io, file: std.Io.File, bytes: []const u8) ScratchWriteError!void {
-    assert(file.handle >= 0);
+    assert(descriptor_valid(file.handle));
     assert(bytes.len <= std.math.maxInt(u32));
 
     try file.setLength(io, bytes.len);

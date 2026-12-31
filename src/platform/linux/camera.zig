@@ -328,6 +328,8 @@ fn format_set(descriptor: sys.Descriptor, mode: *const Mode) DeviceError!void {
     if (granted.width != mode.width) return error.FormatRejected;
     if (granted.height != mode.height) return error.FormatRejected;
     if (granted.pixel_format != @backingInt(mode.format)) return error.FormatRejected;
+    if (mode.format != .nv12) return;
+    if (granted.line_bytes != mode.width) return error.FormatRejected;
 }
 
 fn parameters_set(descriptor: sys.Descriptor, mode: *const Mode) DeviceError!void {

@@ -135,7 +135,7 @@ fn phases_split() [ratio][phase_taps]f32 {
     return result;
 }
 
-fn sinc(value: f64) f64 {
+pub fn sinc(value: f64) f64 {
     assert(!std.math.isNan(value));
     assert(@abs(value) < 1e6);
 
@@ -149,7 +149,7 @@ fn sinc(value: f64) f64 {
     return result;
 }
 
-fn bessel(value: f64) f64 {
+pub fn bessel(value: f64) f64 {
     assert(value >= 0);
     assert(value < 32);
 

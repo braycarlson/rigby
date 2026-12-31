@@ -3,7 +3,6 @@ const std = @import("std");
 const ghost = @import("ghost");
 
 const channel = @import("channel.zig");
-const child_module = @import("child.zig");
 const ClipLibrary = @import("clip_library.zig");
 const Emoji = @import("emoji.zig");
 const Grade = @import("grade.zig");
@@ -215,7 +214,6 @@ const chooser_filters_wav = [_]ghost.FileDialogOptions.Filter{
     .{ .mime_types = &.{ "audio/wav", "audio/x-wav", "audio/vnd.wave" }, .name = "WAV audio" },
 };
 const desktops_max: u32 = 16;
-const folder_opener = "xdg-open";
 const folder_stack_bytes: u32 = 256 * 1024;
 const frame_interval_ns: u64 = 33 * std.time.ns_per_ms;
 const look_cache_base: u64 = 100;
@@ -260,7 +258,9 @@ pub fn main(
     window.folder_busy = .init(false);
     window.folder_directory = .empty;
 
-    try window.shared.open(message.start.preview_descriptor, message.start.preview_size);
+    const descriptor = platform.interface.descriptor_decode(message.start.preview_descriptor);
+
+    try window.shared.open(descriptor, message.start.preview_size);
     defer window.shared.deinit();
 
     window.preview.init(&.{ .memory = window.shared.memory, .side = .reader });
@@ -347,14 +347,13 @@ fn interface_build(
         .width = @intCast(screen.window_width_min),
     });
 
+    window.application.window_state_set(window.handle, .maximized) catch |err| {
+        log.warn("the window did not open maximized: {t}", .{err});
+    };
+
     if (start.token.count() > 0) window.raise(start.token.slice());
 
-    window.appearance = start.appearance;
-    window.model.init();
-    window.model.collapsed_restore(start.collapsed);
-    window.model.preview_hidden = start.preview_hidden;
-    window.model.snapshot.appearance = start.appearance;
-    window.picture_generation = 0;
+    window.model_restore(start);
 
     const scheme: ColorScheme = window.application.color_scheme_of();
 
@@ -366,6 +365,17 @@ fn interface_build(
 
     window.stdin_watch = try window.application.descriptor_watch(window.input.file.handle);
     window.tick_timer = try window.application.timer_start(frame_interval_ns, .periodic);
+}
+
+fn model_restore(window: *Window, start: *const channel.Start) void {
+    assert(start.preview_size > 0);
+
+    window.appearance = start.appearance;
+    window.model.init();
+    window.model.collapsed_restore(start.collapsed);
+    window.model.preview_hidden = start.preview_hidden;
+    window.model.snapshot.appearance = start.appearance;
+    window.picture_generation = 0;
 }
 
 fn icon_decode(window: *Window) ?*const ghost.Icon {
@@ -669,27 +679,11 @@ fn folder_run(window: *Window) void {
 
     defer window.folder_busy.store(false, .release);
 
-    const argv = [_][]const u8{ folder_opener, window.folder_directory.slice() };
+    const directory = window.folder_directory.slice();
 
-    var child = std.process.spawn(window.io, .{
-        .argv = &argv,
-        .stderr = .ignore,
-        .stdin = .ignore,
-        .stdout = .ignore,
-    }) catch |err| {
-        log.warn("{s} did not start: {t}", .{ folder_opener, err });
-
-        return window.folder_failed();
+    platform.Native.folder_open(window.io, directory) catch |err| switch (err) {
+        error.FolderUnavailable => window.folder_failed(),
     };
-
-    const term = child_module.reap(&child, window.io) catch |err| {
-        return log.warn("{s} was not reaped: {t}", .{ folder_opener, err });
-    };
-
-    if (term.success()) return;
-
-    log.warn("{s} could not open the clip folder: {any}", .{ folder_opener, term });
-    window.folder_failed();
 }
 
 fn folder_failed(window: *Window) void {

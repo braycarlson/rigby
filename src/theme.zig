@@ -7,12 +7,19 @@ const Color = ghost.Color;
 const ColorScheme = ghost.ColorScheme;
 
 pub const FontStorage = struct {
+    faces: [face_count_max][]const u8,
     regular: [font_bytes_max]u8,
+    semibold: [font_bytes_max]u8,
 };
 
 pub const Fonts = struct {
     faces: []const []const u8,
     regular: []const u8,
+};
+
+const SystemFont = struct {
+    regular: []const u8,
+    semibold: ?[]const u8,
 };
 
 pub const Palette = struct {
@@ -357,16 +364,22 @@ pub const font_regular = @embedFile("font_regular");
 pub const font_semibold = @embedFile("font_semibold");
 pub const font_faces = [_][]const u8{ font_medium, font_semibold };
 
-const system_fonts = [_][]const u8{
-    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
-    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-    "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+const face_count_max: u32 = 1;
+
+const system_fonts = [_]SystemFont{
+    .{ .regular = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/TTF/DejaVuSans.ttf", .semibold = null },
+    .{ .regular = "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", .semibold = null },
+    .{
+        .regular = "C:\\Windows\\Fonts\\segoeui.ttf",
+        .semibold = "C:\\Windows\\Fonts\\seguisb.ttf",
+    },
 };
 
 const stylesheet_rules =
@@ -671,10 +684,18 @@ fn tint(colors: Tint) Palette {
 
 pub fn fonts_load(io: std.Io, storage: *FontStorage) Fonts {
     assert(storage.regular.len == font_bytes_max);
-    assert(font_regular.len > 0);
+    assert(storage.semibold.len == font_bytes_max);
 
-    for (system_fonts) |path| {
-        const regular = font_read(io, path, &storage.regular) orelse continue;
+    for (system_fonts) |candidate| {
+        const regular = font_read(io, candidate.regular, &storage.regular) orelse continue;
+
+        if (candidate.semibold) |path| {
+            if (font_read(io, path, &storage.semibold)) |semibold| {
+                storage.faces[0] = semibold;
+
+                return .{ .faces = &storage.faces, .regular = regular };
+            }
+        }
 
         return .{ .faces = &.{}, .regular = regular };
     }

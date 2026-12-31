@@ -2,7 +2,10 @@ const std = @import("std");
 
 const bounded = @import("bounded");
 
+const platform = @import("platform.zig");
+
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.clips);
 
 const ClipLibrary = @This();
@@ -191,7 +194,7 @@ fn folder_read(
     found: *Found,
 ) ScanError!void {
     assert(group <= library.group_count);
-    assert(directory.handle >= 0);
+    assert(descriptor_valid(directory.handle));
 
     var iterator = directory.iterate();
     var read: u32 = 0;
@@ -243,7 +246,7 @@ fn group_read(
     found: *Found,
 ) void {
     assert(index < library.group_count);
-    assert(parent.handle >= 0);
+    assert(descriptor_valid(parent.handle));
 
     const name = library.groups[index].slice();
 
@@ -265,7 +268,7 @@ fn group_consider(
     found: *const std.Io.Dir.Entry,
 ) bool {
     assert(library.group_count <= groups_max);
-    assert(directory.handle >= 0);
+    assert(descriptor_valid(directory.handle));
     assert(found.name.len > 0);
 
     if (!kind_folder(found.kind)) return false;
@@ -289,7 +292,7 @@ fn linked_kind(
     directory: std.Io.Dir,
     name: []const u8,
 ) error{LinkUnreadable}!std.Io.File.Kind {
-    assert(directory.handle >= 0);
+    assert(descriptor_valid(directory.handle));
     assert(name.len > 0);
 
     const stat = directory.statFile(io, name, stat_options) catch return error.LinkUnreadable;
@@ -350,7 +353,7 @@ fn consider(
 ) bool {
     assert(library.count <= clips_max);
     assert(group <= library.group_count);
-    assert(directory.handle >= 0);
+    assert(descriptor_valid(directory.handle));
 
     if (!file_name_valid(found.name)) return false;
     if (!kind_readable(found.kind)) return false;

@@ -5,6 +5,7 @@ const platform = @import("platform.zig");
 const UpdateSchedule = @import("update_schedule.zig");
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.updater);
 
 const Native = platform.Native;
@@ -55,11 +56,11 @@ pub fn UpdaterType(comptime Host: type) type {
             updater.stopping = .init(false);
             updater.thread = null;
 
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
         }
 
         pub fn deinit(updater: *Updater) void {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
             assert(!updater.stopping.load(.acquire));
 
             if (updater.thread) |thread| {
@@ -73,7 +74,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         pub fn timeout_ms(updater: *const Updater) i32 {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
 
             const result = updater.schedule.timeout_ms(now_ms(updater.io));
 
@@ -83,7 +84,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         pub fn installed(updater: *const Updater) bool {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
 
             if (updater.schedule.installed()) assert(updater.thread == null);
 
@@ -91,7 +92,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         pub fn step(updater: *Updater) void {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
 
             if (!updater.schedule.check_due(now_ms(updater.io))) return;
 
@@ -110,7 +111,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         pub fn reap(updater: *Updater) void {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
 
             const thread = updater.thread orelse return;
 
@@ -125,7 +126,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         fn run(updater: *Updater) void {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
             assert(argument.len > 0);
 
             const result = updater.check();
@@ -135,7 +136,7 @@ pub fn UpdaterType(comptime Host: type) type {
         }
 
         fn check(updater: *Updater) UpdateSchedule.Result {
-            assert(updater.waiter.descriptor >= 0);
+            assert(descriptor_valid(updater.waiter.descriptor));
             assert(Native.program_self.len > 0);
 
             const argv = [_][]const u8{ Native.program_self, argument };

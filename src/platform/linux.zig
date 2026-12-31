@@ -7,6 +7,10 @@ const Loopback = @import("linux/loopback.zig");
 const sys = @import("linux/sys.zig");
 const usage = @import("linux/usage.zig");
 
+pub const data_directory_find = @import("linux/paths.zig").data_directory_find;
+pub const folder_open = @import("linux/paths.zig").folder_open;
+pub const Library = @import("linux/library.zig");
+pub const Readiness = @import("linux/readiness.zig");
 pub const Shared = @import("linux/shared.zig");
 pub const Signals = @import("linux/signals.zig");
 pub const Waiter = @import("linux/waiter.zig");
@@ -41,8 +45,23 @@ pub const Options = struct {
 };
 
 const PollEntries = [poll_entries_max]sys.PollEntry;
+const device_directory = "/dev";
 const poll_entries_max: u32 = 3;
+pub const cuda_library_name = "libcuda.so.1";
+pub const model_directories = [_][]const u8{
+    "/usr/local/share/rigby/models",
+    "/usr/share/rigby/models",
+};
+
 pub const program_self = "/proc/self/exe";
+
+pub const service_command: ?[]const []const u8 = &.{
+    "systemctl",
+    "--user",
+    "start",
+    "rigby.service",
+};
+
 pub const wait_timeout_forever: i32 = -1;
 
 comptime {
@@ -85,6 +104,13 @@ pub fn readable_wait(descriptor: interface.Descriptor, timeout_ms: i32) interfac
     return entries[0].revents & events != 0;
 }
 
+pub fn cameras_watch(watch: *Watch) Watch.Error!void {
+    assert(device_directory.len > 0);
+    assert(device_directory[0] == '/');
+
+    try watch.init(device_directory, .arrivals);
+}
+
 pub fn memory_discard(bytes: []align(std.heap.page_size_min) u8) void {
     assert(bytes.len > 0);
     assert(@intFromPtr(bytes.ptr) % std.heap.page_size_min == 0);
@@ -104,6 +130,10 @@ pub fn memory_release(bytes: []align(std.heap.page_size_min) u8) void {
 
     assert(std.os.linux.errno(raw) == .SUCCESS);
 }
+
+pub fn devices_restore() PlatformError!void {}
+
+pub fn log_open(_: *const std.process.Environ.Map) void {}
 
 pub fn process_bound(seconds: u32) PlatformError!void {
     assert(seconds > 0);
@@ -129,7 +159,13 @@ pub fn process_cpu_ticks(process: i32) ?u64 {
     return usage.process_ticks(process);
 }
 
-pub fn process_open(process: i32) PlatformError!interface.Descriptor {
+pub fn process_id(process: std.process.Child.Id) i32 {
+    assert(process > 0);
+
+    return process;
+}
+
+pub fn process_open(process: std.process.Child.Id) PlatformError!interface.Descriptor {
     assert(process > 0);
     assert(program_self.len > 0);
 
@@ -141,6 +177,16 @@ pub fn pipe_open() PlatformError![2]interface.Descriptor {
     assert(@sizeOf(interface.Descriptor) == 4);
 
     return sys.pipe_open() catch error.ControlUnavailable;
+}
+
+pub fn program_resolve(
+    program: []const u8,
+    buffer: *interface.ProgramBuffer,
+) PlatformError![]const u8 {
+    assert(program.len > 0);
+    assert(buffer.len == interface.program_bytes_max);
+
+    return program;
 }
 
 pub fn process_stop(descriptor: interface.Descriptor) void {

@@ -8,6 +8,7 @@ const model_module = @import("model.zig");
 const platform = @import("platform.zig");
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.models);
 
 const Model = model_module.Model;
@@ -88,11 +89,11 @@ pub fn ModelStoreType(comptime Host: type) type {
                 store.states.set(model, state);
             }
 
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
         }
 
         pub fn deinit(store: *ModelStore) void {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             if (store.thread != null) {
                 store.cancel();
@@ -106,7 +107,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn install(store: *ModelStore, model: Model) InstallError!void {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             if (store.installing != null) return;
             if (store.states.get(model) != .absent) return;
@@ -134,7 +135,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn cancel(store: *ModelStore) void {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             if (store.thread == null) return;
 
@@ -143,7 +144,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn reap(store: *ModelStore) ?Reaped {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             const thread = store.thread orelse return null;
 
@@ -172,7 +173,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn remove(store: *ModelStore, model: Model) installer.StorageError!void {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             if (store.states.get(model) != .installed) return;
 
@@ -192,7 +193,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn progress_permille(store: *const ModelStore) u16 {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             const model = store.installing orelse return 0;
 
@@ -212,7 +213,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn installed(store: *const ModelStore) Model.Set {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             var result: Model.Set = .empty;
 
@@ -226,7 +227,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         pub fn path(store: *const ModelStore, model: Model) []const u8 {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
 
             const result = store.paths.getPtrConst(model).slice();
 
@@ -279,7 +280,7 @@ pub fn ModelStoreType(comptime Host: type) type {
         }
 
         fn directory_open(store: *const ModelStore) std.Io.Dir.OpenError!std.Io.Dir {
-            assert(store.waiter.descriptor >= 0);
+            assert(descriptor_valid(store.waiter.descriptor));
             assert(store.directory.count() > 0);
 
             const options: std.Io.Dir.OpenOptions = .{

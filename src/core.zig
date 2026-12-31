@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const mantra = @import("mantra");
 const umbra = @import("umbra");
 
 const audio_module = @import("audio.zig");
@@ -26,6 +25,7 @@ const snapshot_module = @import("snapshot.zig");
 const UpdaterType = @import("updater.zig").UpdaterType;
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.core);
 
 const Allocator = std.mem.Allocator;
@@ -106,7 +106,7 @@ const AudioBackend = struct {
     pub const Converter = audio_module.Converter;
     pub const Denoiser = audio_module.Suppressor;
     pub const Isolator = audio_module.Isolator;
-    pub const Mixer = mantra.Mixer;
+    pub const Mixer = platform.Mixer;
     pub const Waiter = Native.Waiter;
 };
 
@@ -223,7 +223,7 @@ const Replacement = struct {
 };
 
 const audio_stack_bytes: u32 = 1024 * 1024;
-const mixer_options: mantra.Mixer.Options = .{};
+const mixer_options: platform.Mixer.Options = .{};
 const bridge_stack_bytes: u32 = 256 * 1024;
 const clip_compare_bytes: u32 = 64 * 1024;
 const clip_copies_max: u32 = 99;
@@ -255,6 +255,9 @@ const message_conversion_failed = "Disguise could not start on the GPU.";
 const message_conversion_slow = "Disguise is paused until the GPU can keep up.";
 const message_folder_failed = "The clip folder did not open.";
 const message_image_failed = "Could not use the background image.";
+const message_microphone_blocked = "Windows blocks the microphone. Allow desktop apps to use it " ++
+    "in the Windows privacy settings.";
+const message_microphone_refused = "Windows did not start rigby on the default microphone.";
 const message_model_remove_failed = "The model could not be removed.";
 const message_models_folder_missing = "rigby has no folder to install models into.";
 const message_photo_face_missing = "No face was found in the portrait photo.";
@@ -340,7 +343,7 @@ pub fn init(core: *Core, options: *const Options) !void {
 
 fn fields_reset(core: *Core, options: *const Options) void {
     assert(options.settings_directory.len <= settings_module.path_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     core.allocator = options.allocator;
     core.audio_thread = null;
@@ -460,7 +463,7 @@ fn threads_start(core: *Core) !void {
 
     var watch: Native.Watch = undefined;
 
-    if (watch.init("/dev", .arrivals)) {
+    if (Native.cameras_watch(&watch)) {
         core.video.watch = watch;
     } else |err| {
         log.warn("rigby cannot watch for new cameras: {t}", .{err});
@@ -542,7 +545,7 @@ fn audio_stop(core: *Core) void {
 
 pub fn run(core: *Core) Exit {
     assert(core.video_thread != null);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     var round: u64 = 0;
 
@@ -587,21 +590,21 @@ pub fn run(core: *Core) Exit {
 }
 
 pub fn model_installed(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
-    assert(core.host.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
+    assert(descriptor_valid(core.host.waiter.descriptor));
 
     core.request(.{ .installed = true });
 }
 
 pub fn update_checked(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
-    assert(core.host.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
+    assert(descriptor_valid(core.host.waiter.descriptor));
 
     core.request(.{ .checked = true });
 }
 
 fn relaunch_due(core: *Core) bool {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.shared.memory.len > 0);
 
     if (!core.updater.installed()) return false;
@@ -630,7 +633,7 @@ pub fn request(core: *Core, requests: HostRequests) void {
 
 pub fn request_open(core: *Core, token: []const u8) void {
     assert(token.len <= channel.token_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     core.host_token_set(token);
     core.request(.{ .open = true });
@@ -649,7 +652,7 @@ fn host_token_set(core: *Core, token: []const u8) void {
 
 pub fn request_path(core: *Core, buffer: *[umbra.limits.path_bytes_max]u8) ?[]const u8 {
     assert(buffer.len == umbra.limits.path_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     const instance = core.instance orelse return null;
 
@@ -657,7 +660,7 @@ pub fn request_path(core: *Core, buffer: *[umbra.limits.path_bytes_max]u8) ?[]co
 }
 
 pub fn request_take(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(channel.token_bytes_max >= umbra.Instance.token_bytes_max);
 
     const instance = core.instance orelse return;
@@ -678,14 +681,14 @@ pub fn request_take(core: *Core) void {
 }
 
 pub fn request_quit(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.video_thread != null);
 
     core.request(.{ .quit = true });
 }
 
 fn video_run(core: *Core) void {
-    assert(core.video_thread == null or core.video.waiter.descriptor >= 0);
+    assert(core.video_thread == null or descriptor_valid(core.video.waiter.descriptor));
     assert(video_stack_bytes > 0);
 
     var round: u64 = 0;
@@ -703,7 +706,7 @@ fn video_run(core: *Core) void {
 
 fn video_session(core: *Core) Outcome {
     assert(!core.video.running);
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     var options: Pipeline.Options = undefined;
 
@@ -809,7 +812,7 @@ fn video_failed(core: *Core, err: pipeline_module.Error) void {
 
 fn video_wait(core: *Core) bool {
     assert(!core.video.running);
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     const wait: platform.interface.Wait = .{
         .descriptor = if (core.video.watch) |*watch| watch.descriptor else null,
@@ -841,14 +844,14 @@ fn video_request(core: *Core, requests: Requests) void {
     defer core.mutex.unlock(core.io);
 
     assert(!requests.empty());
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     core.video_request_locked(requests);
 }
 
 fn video_request_locked(core: *Core, requests: Requests) void {
     assert(!requests.empty());
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     if (requests.stop) core.video.stopping = true;
 
@@ -950,13 +953,13 @@ fn live_update(core: *Core) void {
     assert(core.session.camera_count <= snapshot_module.cameras_max);
 
     const snapshot = &core.snapshot;
-    const level = core.audio.level(.microphone);
 
     snapshot.avatar_image = @fromBackingInt(@backingInt(core.effects.avatar_status_get()));
     snapshot.avatar_photo = @fromBackingInt(@backingInt(core.effects.portrait_status_get()));
     snapshot.conversion = core.audio.converter_status();
+    snapshot.coverage = core.audio.microphone_coverage();
     snapshot.defaults = core.audio.defaults();
-    snapshot.level = @intFromFloat(@round(level * 255));
+    snapshot.level = @intFromFloat(@round(core.audio.level(.microphone) * 255));
     snapshot.model_progress = core.models.progress_permille();
     snapshot.models = core.models.states;
     snapshot.monitor = core.audio.monitoring();
@@ -967,7 +970,7 @@ fn live_update(core: *Core) void {
 
 fn status_of(core: *const Core) snapshot_module.Status {
     assert(core.session.camera_count <= snapshot_module.cameras_max);
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     if (core.video.missing) return .missing;
     if (!core.video.running) return .idle;
@@ -988,6 +991,7 @@ fn live_refresh(core: *Core) void {
         .avatar_image = core.snapshot.avatar_image,
         .avatar_photo = core.snapshot.avatar_photo,
         .conversion = core.snapshot.conversion,
+        .coverage = core.snapshot.coverage,
         .defaults = core.snapshot.defaults,
         .image = core.snapshot.image,
         .level = core.snapshot.level,
@@ -1012,6 +1016,7 @@ fn live_refresh(core: *Core) void {
     if (snapshot.avatar_image != previous.avatar_image) changed = true;
     if (snapshot.avatar_photo != previous.avatar_photo) changed = true;
     if (snapshot.conversion != previous.conversion) changed = true;
+    if (snapshot.coverage != previous.coverage) changed = true;
     if (snapshot.defaults != previous.defaults) changed = true;
     if (snapshot.monitor != previous.monitor) changed = true;
     if (snapshot.tune != previous.tune) changed = true;
@@ -1042,6 +1047,8 @@ fn note_text(note: snapshot_module.Note) []const u8 {
         .conversion_failed => message_conversion_failed,
         .conversion_slow => message_conversion_slow,
         .image_failed => message_image_failed,
+        .microphone_blocked => message_microphone_blocked,
+        .microphone_refused => message_microphone_refused,
         .photo_face_missing => message_photo_face_missing,
         .photo_failed => message_photo_failed,
     };
@@ -1123,9 +1130,14 @@ fn sample_take(core: *const Core, nanoseconds: u64) performance.Sample {
     assert(core.bridge.child != null);
     assert(nanoseconds > 0);
 
-    const window: i32 = if (core.bridge.child.?.id) |id| @intCast(id) else performance.absent;
     const child = core.effects.gpu_child_id();
     const gpu: i32 = if (child > 0) child else performance.absent;
+
+    const window: i32 = if (core.bridge.child.?.id) |process|
+        Native.process_id(process)
+    else
+        performance.absent;
+
     const ids = [performance.process_count]i32{ performance.self, window, gpu };
     var processes: [performance.process_count]performance.Process = undefined;
 
@@ -1216,7 +1228,7 @@ fn settings_save_schedule_locked(core: *Core) void {
 }
 
 fn settings_settle(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.settings_directory.count() <= settings_module.path_bytes_max);
 
     if (core.settings_ready()) core.settings_flush();
@@ -1231,7 +1243,7 @@ fn settings_ready(core: *Core) bool {
 
 fn settings_flush(core: *Core) void {
     assert(core.settings_directory.count() <= settings_module.path_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     var path_buffer: [settings_module.path_bytes_max + 32]u8 = undefined;
     var temporary_buffer: [settings_module.path_bytes_max + 32]u8 = undefined;
@@ -1298,7 +1310,7 @@ fn settings_path(core: *const Core, buffer: []u8, name: []const u8) ?[]const u8 
 }
 
 fn window_open(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.shared.memory.len > 0);
 
     if (core.bridge.child != null) return core.window_raise();
@@ -1343,7 +1355,7 @@ fn window_spawn(core: *Core) void {
         .handle = core.shared.descriptor,
     };
 
-    core.bridge.child = std.process.spawn(core.io, .{
+    core.bridge.child = child_module.spawn(core.io, &.{
         .argv = &argv,
         .inherit_files = &.{preview_file},
         .stderr = .inherit,
@@ -1403,7 +1415,7 @@ fn choices_reset(core: *Core) void {
 
 fn window_failed(core: *Core) void {
     assert(core.bridge.child != null);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     log.err("the window threads did not start", .{});
     core.window_close();
@@ -1411,7 +1423,7 @@ fn window_failed(core: *Core) void {
 
 fn window_close(core: *Core) void {
     assert(core.bridge.child != null);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     core.close_request();
 
@@ -1433,7 +1445,7 @@ fn close_request(core: *Core) void {
 }
 
 fn window_reap(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     if (core.bridge.child == null) return;
 
@@ -1585,14 +1597,14 @@ fn start_of(core: *Core) channel.Start {
     core.mutex.lockUncancelable(core.io);
     defer core.mutex.unlock(core.io);
 
-    assert(core.shared.descriptor >= 0);
+    assert(descriptor_valid(core.shared.descriptor));
     assert(core.shared.memory.len > 0);
 
     return .{
         .appearance = core.store.appearance,
         .collapsed = core.collapsed,
         .geometry = core.geometry,
-        .preview_descriptor = core.shared.descriptor,
+        .preview_descriptor = platform.interface.descriptor_encode(core.shared.descriptor),
         .preview_hidden = core.preview_hidden,
         .preview_size = core.shared.memory.len,
         .token = core.bridge.start_token,
@@ -1703,7 +1715,7 @@ fn model_cancel(core: *Core) void {
     core.mutex.lockUncancelable(core.io);
     defer core.mutex.unlock(core.io);
 
-    assert(core.models.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.models.waiter.descriptor));
 
     core.models.cancel();
 }
@@ -1761,7 +1773,7 @@ fn recording_begin(core: *Core, slot: u32) void {
 
 fn recording_end(core: *Core) void {
     assert(core.snapshot.generation > 0);
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
 
     if (core.snapshot.recording.state == .idle) return;
 
@@ -1777,7 +1789,7 @@ fn model_install(core: *Core, model: Model) void {
     defer core.mutex.unlock(core.io);
 
     assert(core.bridge.child != null);
-    assert(core.models.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.models.waiter.descriptor));
 
     core.models.install(model) catch |err| {
         const text = switch (err) {
@@ -1793,7 +1805,7 @@ fn model_install(core: *Core, model: Model) void {
 
 fn model_remove(core: *Core, model: Model) void {
     assert(core.bridge.child != null);
-    assert(core.models.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.models.waiter.descriptor));
 
     const installed = core.model_delete(model) orelse return;
 
@@ -1821,8 +1833,8 @@ fn model_delete(core: *Core, model: Model) ?Model.Set {
 }
 
 fn models_reap(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
-    assert(core.models.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
+    assert(descriptor_valid(core.models.waiter.descriptor));
 
     const installation = core.installation_take() orelse return;
 
@@ -1862,7 +1874,7 @@ fn hint_dismiss(core: *Core, model: Model) void {
 }
 
 fn models_apply(core: *Core, model: Model, installed: Model.Set) void {
-    assert(core.video.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.video.waiter.descriptor));
     assert(installed.count() <= std.enums.values(Model).len);
 
     switch (model) {
@@ -1994,8 +2006,8 @@ fn outcome_apply(
 }
 
 fn wait_timeout_ms(core: *Core) i32 {
-    assert(core.signals.descriptor >= 0);
-    assert(core.host.waiter.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
+    assert(descriptor_valid(core.host.waiter.descriptor));
 
     const updater = core.updater.timeout_ms();
     const clips = core.clips.debounce.timeout_ms(core.clock_ns());
@@ -2033,7 +2045,7 @@ fn timeout_earliest(timeouts: []const i32) i32 {
 
 fn clips_note(core: *Core) void {
     assert(core.clips.watch != null);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     const clips = &core.clips;
 
@@ -2049,7 +2061,7 @@ fn clips_note(core: *Core) void {
 }
 
 fn clips_settle(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.clips.directory.count() <= ClipLibrary.directory_bytes_max);
 
     if (!core.clips.debounce.ready(core.clock_ns())) return;
@@ -2067,7 +2079,7 @@ fn clock_ns(core: *const Core) u64 {
 }
 
 fn clips_refresh(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.clips.directory.count() <= ClipLibrary.directory_bytes_max);
 
     core.clips_scan();
@@ -2144,7 +2156,7 @@ fn clips_watch_groups(core: *Core) void {
 
 fn clip_folder_want(core: *Core, path: []const u8) void {
     assert(path.len <= settings_module.path_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     if (!settings_module.clip_folder_valid(path)) {
         log.warn("the window sent a clip folder rigby cannot use", .{});
@@ -2169,7 +2181,7 @@ fn wanted_folder_set(core: *Core, path: []const u8) void {
 
 fn clip_import_want(core: *Core, path: []const u8) void {
     assert(path.len <= settings_module.path_bytes_max);
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
 
     if (!std.Io.Dir.path.isAbsolute(path)) {
         log.warn("the window sent a voice clip path that is not absolute", .{});
@@ -2194,7 +2206,7 @@ fn wanted_import_set(core: *Core, path: []const u8) void {
 }
 
 fn clips_wanted_apply(core: *Core) void {
-    assert(core.signals.descriptor >= 0);
+    assert(descriptor_valid(core.signals.descriptor));
     assert(core.clips.directory.count() <= ClipLibrary.directory_bytes_max);
 
     const wanted = core.clips_wanted_take();
@@ -2247,11 +2259,12 @@ fn clip_import(core: *Core, path: []const u8) void {
     assert(std.Io.Dir.path.isAbsolute(path));
 
     const directory = core.clips.directory.slice();
+    var inside: ClipLibrary.Name = .empty;
 
-    if (core.clip_relative(path)) |relative| {
+    if (core.clip_relative(path, &inside)) {
         core.clips_refresh();
 
-        return core.clip_select(relative);
+        return core.clip_select(inside.slice());
     }
 
     const name = std.Io.Dir.path.basename(path);
@@ -2279,24 +2292,35 @@ fn clip_import_refuse(core: *Core, path: []const u8) void {
     core.message_set(.failure, message_clip_import_failed);
 }
 
-fn clip_relative(core: *const Core, path: []const u8) ?[]const u8 {
+fn clip_relative(core: *const Core, path: []const u8, name: *ClipLibrary.Name) bool {
     assert(core.clips.directory.count() <= ClipLibrary.directory_bytes_max);
     assert(path.len > 0);
 
     const directory = core.clips.directory.slice();
 
-    if (directory.len == 0) return null;
-    if (path.len <= directory.len + 1) return null;
-    if (!std.mem.startsWith(u8, path, directory)) return null;
-    if (path[directory.len] != '/') return null;
+    if (directory.len == 0) return false;
+    if (path.len <= directory.len + 1) return false;
+    if (!std.mem.startsWith(u8, path, directory)) return false;
+    if (!std.Io.Dir.path.isSep(path[directory.len])) return false;
 
     const relative = path[directory.len + 1 ..];
 
-    if (!ClipLibrary.name_valid(relative)) return null;
+    if (relative.len > ClipLibrary.name_bytes_max) return false;
 
-    assert(relative.len > 0);
+    var buffer: [ClipLibrary.name_bytes_max]u8 = undefined;
+    const spelled = buffer[0..relative.len];
 
-    return relative;
+    for (spelled, relative) |*target, byte| {
+        target.* = if (std.Io.Dir.path.isSep(byte)) '/' else byte;
+    }
+
+    if (!ClipLibrary.name_valid(spelled)) return false;
+
+    name.set(spelled) catch |err| switch (err) {
+        error.Overflow => unreachable,
+    };
+
+    return true;
 }
 
 fn clip_copy(core: *Core, copy: *const ClipCopy, target: *ClipLibrary.Name) !void {
@@ -2364,7 +2388,7 @@ fn clip_copy(core: *Core, copy: *const ClipCopy, target: *ClipLibrary.Name) !voi
 
 fn clip_same(core: *Core, compare: *const ClipCompare) !bool {
     assert(compare.size <= clip_import_bytes_max);
-    assert(compare.folder.handle >= 0);
+    assert(descriptor_valid(compare.folder.handle));
     assert(compare.name.len > 0);
     assert(std.Io.Dir.path.isAbsolute(compare.source));
 

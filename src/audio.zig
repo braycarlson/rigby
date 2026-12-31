@@ -7,6 +7,7 @@ pub const EchoCanceller = @import("audio/echo_canceller.zig");
 pub const Isolator = @import("audio/isolator.zig");
 pub const Meter = @import("audio/meter.zig");
 pub const pipeline = @import("audio/pipeline.zig");
+pub const rate_converter = @import("audio/rate_converter.zig");
 pub const Resampler = @import("audio/resampler.zig");
 pub const Splitter = @import("audio/splitter.zig");
 pub const Strip = @import("audio/strip.zig");

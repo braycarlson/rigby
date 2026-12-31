@@ -1,9 +1,11 @@
 const std = @import("std");
 
 const fuzz = @import("../testing/fuzz.zig");
+const platform = @import("../platform.zig");
 const zip = @import("zip.zig");
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 
 const fixture = @embedFile("fixtures/stored.zip");
 const fixture64 = @embedFile("fixtures/stored64.zip");
@@ -115,7 +117,7 @@ const Disk = struct {
 
 fn check_directory(disk: Disk, input: []const u8) void {
     assert(disk.buffer.len >= zip.directory_bytes_max);
-    assert(disk.file.handle >= 0);
+    assert(descriptor_valid(disk.file.handle));
     assert(input.len <= storage_bytes);
 
     const archive = zip.Archive.init(input);
