@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const slot_exchange = @import("slot_exchange.zig");
+
 const assert = std.debug.assert;
 
 const Preview = @This();
@@ -10,7 +12,7 @@ slot_bytes: u32,
 slots: []u8,
 
 pub const Header = extern struct {
-    exchange: std.atomic.Value(u32),
+    exchange: slot_exchange.Word,
     frames: [slot_count]Frame,
     generation: std.atomic.Value(u64),
     wanted: std.atomic.Value(u32),
@@ -29,81 +31,23 @@ pub const Picture = struct {
     width: u32,
 };
 
-pub const Side = enum {
-    reader,
-    writer,
-};
+pub const Side = slot_exchange.Side;
 
 pub const Options = struct {
     memory: []align(header_alignment) u8,
     side: Side,
 };
 
-pub const slot_count: u32 = 3;
+pub const slot_count: u32 = slot_exchange.slot_count;
 pub const header_bytes: u32 = 4096;
-const exchange_attempts_max: u32 = 64;
-const fresh_bit: u32 = 1 << 8;
 const header_alignment = 4096;
 const slot_mask: u32 = 0xff;
-const slot_sum: u32 = 0 + 1 + 2;
-const writer_shift: u5 = 16;
 
 comptime {
     assert(@sizeOf(Header) <= header_bytes);
     assert(slot_count == 3);
-    assert(slot_sum == @divExact(slot_count * (slot_count - 1), 2));
-    assert(fresh_bit > slot_mask);
-    assert(@as(u32, 1) << writer_shift > fresh_bit);
+    assert(slot_mask > slot_count);
 }
-
-const Word = struct {
-    fresh: bool,
-    middle: u32,
-    writer: u32,
-
-    fn pack(word: Word) u32 {
-        assert(word.middle < slot_count);
-        assert(word.writer < slot_count);
-        assert(word.middle != word.writer);
-
-        const fresh: u32 = if (word.fresh) fresh_bit else 0;
-
-        const result = word.middle | fresh | word.writer << writer_shift;
-
-        assert(std.meta.eql(unpack(result), word));
-
-        return result;
-    }
-
-    fn unpack(raw: u32) Word {
-        assert(raw >> writer_shift <= slot_mask);
-        assert(raw & ~(slot_mask | fresh_bit | slot_mask << writer_shift) == 0);
-
-        const word: Word = .{
-            .fresh = raw & fresh_bit != 0,
-            .middle = raw & slot_mask,
-            .writer = raw >> writer_shift & slot_mask,
-        };
-
-        assert(word.middle < slot_count);
-        assert(word.writer < slot_count);
-        assert(word.middle != word.writer);
-
-        return word;
-    }
-
-    fn reader(word: Word) u32 {
-        assert(word.middle != word.writer);
-        assert(word.middle + word.writer <= slot_sum);
-
-        const result = slot_sum - word.middle - word.writer;
-
-        assert(result != word.middle);
-        assert(result != word.writer);
-
-        return result;
-    }
-};
 
 pub fn memory_size(slot_bytes: u32) u64 {
     assert(slot_bytes > 0);
@@ -121,14 +65,14 @@ pub fn format(memory: []align(header_alignment) u8) void {
     assert(@intFromPtr(memory.ptr) % header_alignment == 0);
 
     const header: *Header = @ptrCast(memory.ptr);
-    const initial: Word = .{ .fresh = false, .middle = 1, .writer = 0 };
 
-    header.exchange = .init(initial.pack());
     header.frames = @splat(.{ .generation = 0, .height = 0, .width = 0 });
     header.generation = .init(0);
     header.wanted = .init(0);
 
-    assert(Word.unpack(header.exchange.load(.acquire)).reader() == 2);
+    slot_exchange.reset(&header.exchange);
+
+    assert(slot_exchange.slot_of(&header.exchange, .reader) == 2);
 }
 
 pub fn init(preview: *Preview, options: *const Options) void {
@@ -139,15 +83,12 @@ pub fn init(preview: *Preview, options: *const Options) void {
     preview.slots = options.memory[header_bytes..];
     preview.slot_bytes = @intCast(@divExact(preview.slots.len, slot_count));
 
-    const word = Word.unpack(preview.header.exchange.load(.acquire));
-
-    preview.owned = switch (options.side) {
-        .reader => word.reader(),
-        .writer => word.writer,
-    };
+    preview.owned = slot_exchange.slot_of(
+        &preview.header.exchange,
+        options.side,
+    ) orelse unreachable;
 
     assert(preview.owned < slot_count);
-    assert(preview.owned != word.middle);
 }
 
 pub fn slots_memory(preview: *const Preview) []align(header_alignment) u8 {
@@ -188,56 +129,23 @@ pub fn publish(preview: *Preview, picture: *const Picture) void {
         .width = picture.width,
     };
 
-    var raw = preview.header.exchange.load(.acquire);
-    var attempt: u32 = 0;
+    preview.owned = slot_exchange.give(&preview.header.exchange, written) orelse unreachable;
 
-    while (attempt < exchange_attempts_max) : (attempt += 1) {
-        const word = Word.unpack(raw);
-
-        assert(word.writer == written);
-
-        const next: Word = .{ .fresh = true, .middle = written, .writer = word.middle };
-        const exchange = &preview.header.exchange;
-
-        raw = exchange.cmpxchgStrong(raw, next.pack(), .acq_rel, .acquire) orelse {
-            preview.owned = word.middle;
-
-            assert(preview.owned < slot_count);
-            assert(preview.owned != written);
-
-            return;
-        };
-    }
-
-    unreachable;
+    assert(preview.owned < slot_count);
+    assert(preview.owned != written);
 }
 
 pub fn take(preview: *Preview) ?Picture {
     assert(preview.owned < slot_count);
     assert(preview.slot_bytes > 0);
 
-    var raw = preview.header.exchange.load(.acquire);
-    var attempt: u32 = 0;
-
-    while (attempt < exchange_attempts_max) : (attempt += 1) {
-        const word = Word.unpack(raw);
-
-        if (!word.fresh) return null;
-
-        assert(word.middle != preview.owned);
-        assert(word.writer != preview.owned);
-
-        const next: Word = .{ .fresh = false, .middle = preview.owned, .writer = word.writer };
-        const exchange = &preview.header.exchange;
-
-        raw = exchange.cmpxchgStrong(raw, next.pack(), .acq_rel, .acquire) orelse {
-            preview.owned = word.middle;
-
-            return preview.picture_of(preview.owned);
-        };
+    switch (slot_exchange.take(&preview.header.exchange, preview.owned)) {
+        .lost => unreachable,
+        .none => return null,
+        .slot => |slot| preview.owned = slot,
     }
 
-    unreachable;
+    return preview.picture_of(preview.owned);
 }
 
 fn picture_of(preview: *const Preview, index: u32) Picture {

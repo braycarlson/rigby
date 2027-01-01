@@ -449,6 +449,46 @@ test "compressed frames are decoded before they reach the loopback" {
     try conserved(&pipeline);
 }
 
+test "a planar camera reaches the applications as packed frames" {
+    var effects: FakeEffects = undefined;
+
+    effects.init(effects_off);
+
+    var pipeline: Pipeline = undefined;
+
+    const options: Fake.Options = .{
+        .camera = .planar,
+        .consumers = &.{1},
+        .frames_per_session = 3,
+    };
+
+    try session_open(&pipeline, &options_of(options, &effects));
+    defer session_close(&pipeline);
+
+    try testing.expectEqual(platform.interface.Fourcc.nv12, pipeline.mode.format);
+    try testing.expectEqual(pipeline_module.Status.shutdown, try pipeline.run());
+
+    const pixels = Fake.frame_height * Fake.frame_width;
+
+    for (0..pixels) |pixel| {
+        const index: u32 = @intCast(pixel);
+        const row = @divFloor(index, Fake.frame_width);
+        const column = index % Fake.frame_width;
+        const chroma = pixels + @divFloor(row, 2) * Fake.frame_width + column;
+        const packed_pair = pipeline.platform.written[2 * pixel ..][0..2];
+
+        const expected = [2]u8{
+            Fake.pattern_byte(.{ .offset = index, .sequence = 2 }),
+            Fake.pattern_byte(.{ .offset = chroma, .sequence = 2 }),
+        };
+
+        try testing.expectEqualSlices(u8, &expected, packed_pair);
+    }
+
+    try testing.expectEqual(@as(u64, 3), pipeline.counters.frames_written);
+    try conserved(&pipeline);
+}
+
 test "an active processor transforms every frame of its session" {
     var effects: FakeEffects = undefined;
 
@@ -990,6 +1030,10 @@ fn audio_destroy(pipeline: *Audio) void {
     testing.allocator.destroy(pipeline);
 }
 
+fn chosen_of(pipeline: *const Audio, route: audio.pipeline.Route) []const u8 {
+    return pipeline.chosen[@backingInt(route)].slice();
+}
+
 fn stream_of(
     mixer: *AudioBackend.Mixer,
     direction: mantra.Direction,
@@ -1067,7 +1111,7 @@ test "the virtual microphone carries processed audio only while an application r
     const application = try stream_of(mixer, .capture, audio.pipeline.microphone_source, 2);
 
     try pipeline.step();
-    try testing.expectEqualStrings("test_microphone.monitor", pipeline.chosen.slice());
+    try testing.expectEqualStrings("test_microphone.monitor", chosen_of(pipeline, .microphone));
     try passage_expect(.{ .listener = application, .pipeline = pipeline, .speaker = voice });
     try testing.expect(pipeline.level(.microphone) > 0.5);
 
@@ -1242,7 +1286,7 @@ test "a default device that rigby owns is passed over for a real one" {
 
     try testing.expect(pipeline.waiter.wakes.load(.acquire) > 0);
     try pipeline.step();
-    try testing.expectEqualStrings("fake-capture-0", pipeline.chosen.slice());
+    try testing.expectEqualStrings("fake-capture-0", chosen_of(pipeline, .microphone));
     try mixer.close_stream(application);
     try pipeline.step();
     try testing.expect(!pipeline.streaming());
@@ -1313,7 +1357,7 @@ fn handover_check(handover: *const Handover) !void {
     );
 
     try pipeline.step();
-    try testing.expectEqualStrings(handover.before, pipeline.chosen.slice());
+    try testing.expectEqualStrings(handover.before, chosen_of(pipeline, handover.route));
     try mixer.close_stream(application);
     try pipeline.step();
 
@@ -1589,4 +1633,464 @@ test "settings pack into one word and unpack to the same values" {
 
     try testing.expectEqual(@as(i32, -12), strip_extreme(false).get(.treble));
     try testing.expectEqual(@as(i32, 100), strip_extreme(true).get(.gate));
+}
+
+const duplex = @import("duplex.zig");
+const effect_mixer = @import("effect_mixer.zig");
+const FakeSound = @import("testing/fake_sound.zig");
+
+const EffectBackend = struct {
+    pub const Canceller = FakeCanceller;
+    pub const Converter = FakeConverter;
+    pub const Denoiser = FakeDenoiser;
+    pub const Isolator = FakeIsolator;
+    pub const Mixer = effect_mixer.EffectMixerType(FakeSound);
+    pub const Waiter = FakeWaiter;
+};
+
+const EffectAudio = audio.pipeline.PipelineType(EffectBackend);
+
+const Desk = struct {
+    pipeline: EffectAudio,
+
+    fn create(settings: AudioSettings, options: FakeSound.Options) !*Desk {
+        const desk = try testing.allocator.create(Desk);
+        errdefer testing.allocator.destroy(desk);
+
+        try desk.pipeline.init(.{
+            .canceller = canceller_fake,
+            .converter = .idle,
+            .denoiser = denoiser_fake,
+            .isolator = isolator_fake,
+            .mixer = options,
+            .settings = settings,
+            .strip = .neutral,
+            .tune = .neutral,
+            .voice = .neutral,
+        });
+
+        try desk.pipeline.open();
+        try desk.pipeline.step();
+
+        return desk;
+    }
+
+    fn destroy(desk: *Desk) void {
+        desk.pipeline.close();
+        desk.pipeline.deinit();
+        testing.allocator.destroy(desk);
+    }
+
+    fn sound(desk: *Desk) *FakeSound {
+        return &desk.pipeline.mixer.platform;
+    }
+
+    fn settle(desk: *Desk) !void {
+        desk.sound().settle();
+        try desk.pipeline.step();
+    }
+
+    fn opened(desk: *Desk, route: audio.pipeline.Route) []const u8 {
+        const path = &desk.pipeline.paths[@backingInt(route)];
+
+        if (path.input == null) return "";
+
+        return desk.pipeline.opened[@backingInt(route)].slice();
+    }
+
+    fn heard(desk: *Desk, name: FakeSound.Name, rounds: u32) !f32 {
+        assert(rounds > 0);
+
+        for (0..rounds) |_| {
+            _ = desk.sound().period(name, 0.5);
+            try desk.pipeline.step();
+        }
+
+        const output = desk.sound().period(name, 0.5);
+        const result = output[output.len - 1];
+
+        try desk.pipeline.step();
+
+        return result;
+    }
+
+    fn raw_heard(desk: *Desk, name: FakeSound.Name) !bool {
+        const output = desk.sound().period(name, 0.5);
+
+        for (output) |sample| {
+            if (sample > 0) return true;
+        }
+
+        try desk.pipeline.step();
+
+        return false;
+    }
+};
+
+test "the effect sends the voice through rigby while a program records, at each rate" {
+    for ([_]u32{ 16000, 44100, 48000, 96000 }) |rate| {
+        const desk = try Desk.create(audio_denoised, .{ .rate = rate });
+        defer desk.destroy();
+
+        try testing.expect(!desk.pipeline.streaming());
+
+        desk.sound().program_start(.microphone);
+        try desk.settle();
+
+        try testing.expect(desk.pipeline.streaming());
+        try testing.expectEqual(@as(u32, 1), desk.pipeline.routes_wanted_count());
+        try testing.expectEqualStrings("microphone", desk.opened(.microphone));
+
+        for (0..3) |_| try testing.expect(!try desk.raw_heard(.microphone) or rate == 48000);
+
+        try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 100), 1e-3);
+        try testing.expectApproxEqAbs(@as(f32, 0.5), desk.pipeline.level(.microphone), 0.3);
+
+        desk.sound().program_stop(.microphone);
+        try desk.settle();
+
+        try testing.expect(!desk.pipeline.streaming());
+        try testing.expectEqual(@as(u32, 0), desk.pipeline.routes_wanted_count());
+    }
+}
+
+test "the raw voice is never heard between the start of a recording and rigby's first answer" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    desk.sound().program_start(.microphone);
+    desk.sound().settle();
+
+    for (0..100) |_| {
+        for (desk.sound().period(.microphone, 0.5)) |sample| {
+            try testing.expectEqual(@as(f32, 0), sample);
+        }
+    }
+
+    for (0..100) |_| {
+        try desk.pipeline.step();
+
+        for (desk.sound().period(.microphone, 0.5)) |sample| {
+            try testing.expect(sample <= 0.25);
+        }
+    }
+}
+
+test "the meter starts the microphone itself, and lets it go when it closes" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const microphone = desk.sound().device_named(.microphone);
+
+    desk.pipeline.meter(true);
+    try desk.pipeline.step();
+
+    try testing.expectEqual(@as(u32, 1), microphone.holds);
+    try testing.expectEqual(@as(u32, 1), desk.pipeline.routes_wanted_count());
+    try testing.expect(!desk.pipeline.streaming());
+
+    try desk.settle();
+
+    try testing.expect(desk.pipeline.streaming());
+    _ = try desk.heard(.microphone, 10);
+    try testing.expect(desk.pipeline.level(.microphone) > 0);
+
+    desk.pipeline.meter(false);
+    try desk.pipeline.step();
+
+    try testing.expectEqual(@as(u32, 0), microphone.holds);
+
+    try desk.settle();
+
+    try testing.expect(!desk.pipeline.streaming());
+    try testing.expectEqual(@as(u32, 0), desk.pipeline.routes_wanted_count());
+}
+
+test "a program that records keeps its voice when the meter opens and closes" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const microphone = desk.sound().device_named(.microphone);
+
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+
+    desk.pipeline.meter(true);
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 0), microphone.holds);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 20), 1e-3);
+
+    desk.sound().program_stop(.microphone);
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 1), microphone.holds);
+
+    const ended = microphone.region.session;
+
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+    try testing.expectEqual(ended +% 1, microphone.effect.session);
+    try desk.settle();
+    try testing.expect(desk.pipeline.streaming());
+
+    desk.pipeline.meter(false);
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 0), microphone.holds);
+    try testing.expect(desk.pipeline.streaming());
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 20), 1e-3);
+}
+
+test "a program on another microphone takes rigby from the meter, and gives it back" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    desk.pipeline.meter(true);
+    try desk.settle();
+    try desk.settle();
+    try testing.expectEqualStrings("microphone", desk.opened(.microphone));
+
+    desk.sound().program_start(.microphone_second);
+    try desk.settle();
+    try testing.expectEqualStrings("microphone_second", desk.opened(.microphone));
+    try testing.expectEqual(@as(u32, 0), desk.sound().device_named(.microphone).holds);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone_second, 20), 1e-3);
+
+    desk.sound().program_stop(.microphone_second);
+    try desk.settle();
+    try desk.settle();
+    try testing.expectEqualStrings("microphone", desk.opened(.microphone));
+
+    desk.sound().default_set(.microphone_second);
+    try desk.settle();
+    try desk.settle();
+    try testing.expectEqualStrings("microphone_second", desk.opened(.microphone));
+    try testing.expectEqual(@as(u32, 0), desk.sound().device_named(.microphone).holds);
+
+    desk.pipeline.meter(false);
+    try desk.settle();
+    try desk.settle();
+    try testing.expect(!desk.pipeline.streaming());
+}
+
+test "a microphone that was off for a moment is opened again for the meter" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const microphone = desk.sound().device_named(.microphone);
+
+    desk.pipeline.meter(true);
+    try desk.settle();
+    try desk.settle();
+    try testing.expect(desk.pipeline.streaming());
+
+    desk.sound().restart(.microphone);
+    try testing.expectEqual(@as(u32, 0), microphone.holds);
+
+    try desk.settle();
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 1), microphone.holds);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 20), 1e-3);
+
+    desk.pipeline.meter(false);
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 0), microphone.holds);
+}
+
+test "microphones always take the effect, and speakers once speaker noise removal is on" {
+    const desk = try Desk.create(audio_quiet, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    try testing.expect(desk.sound().covered.get(.capture));
+    try testing.expect(!desk.sound().covered.get(.render));
+
+    desk.pipeline.configure(audio_speaker);
+    try desk.settle();
+    try testing.expect(desk.sound().covered.get(.render));
+}
+
+test "a microphone that Windows keeps from the effect is reported until the audio stops" {
+    const desk = try Desk.create(audio_quiet, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    try testing.expectEqual(.unknown, desk.pipeline.microphone_coverage());
+
+    for ([_]platform.interface.Coverage{ .covered, .refused, .blocked }) |coverage| {
+        desk.sound().coverage_set(.capture, coverage);
+        try desk.settle();
+        try testing.expectEqual(coverage, desk.pipeline.microphone_coverage());
+    }
+
+    desk.pipeline.detach();
+    try testing.expectEqual(.unknown, desk.pipeline.microphone_coverage());
+    try desk.pipeline.attach();
+}
+
+test "with two microphones in use, rigby takes the default and passes the other untouched" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    desk.sound().program_start(.microphone);
+    desk.sound().program_start(.microphone_second);
+    try desk.settle();
+
+    try testing.expectEqualStrings("microphone", desk.opened(.microphone));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 20), 1e-3);
+    try testing.expectEqual(@as(f32, 0.5), try desk.heard(.microphone_second, 2));
+
+    desk.sound().default_set(.microphone_second);
+    try desk.settle();
+    try testing.expectEqualStrings("microphone", desk.opened(.microphone));
+
+    desk.sound().program_stop(.microphone);
+    try desk.settle();
+    try testing.expectEqualStrings("microphone_second", desk.opened(.microphone));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone_second, 20), 1e-3);
+}
+
+test "the speaker's effect passes sound untouched until speaker noise removal is on" {
+    const desk = try Desk.create(audio_quiet, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    desk.sound().program_start(.speaker);
+    try desk.settle();
+    try testing.expect(!desk.pipeline.streaming());
+    try testing.expectEqual(@as(f32, 0.5), try desk.heard(.speaker, 2));
+
+    desk.pipeline.configure(audio_speaker);
+    try desk.settle();
+    try testing.expectEqualStrings("speaker", desk.opened(.speaker));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.speaker, 20), 1e-3);
+
+    desk.pipeline.configure(audio_quiet);
+    try desk.settle();
+    try testing.expect(!desk.pipeline.streaming());
+    try testing.expectEqual(@as(f32, 0.5), try desk.heard(.speaker, 2));
+}
+
+test "quitting passes the voice on at once, while a restart of the session keeps it silent" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer {
+        desk.pipeline.deinit();
+        testing.allocator.destroy(desk);
+    }
+
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+    _ = try desk.heard(.microphone, 10);
+
+    desk.pipeline.detach();
+
+    for (desk.sound().period(.microphone, 0.5)) |sample| {
+        try testing.expectEqual(@as(f32, 0), sample);
+    }
+
+    try desk.pipeline.attach();
+    try desk.pipeline.step();
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 10), 1e-3);
+
+    desk.pipeline.stop();
+    desk.pipeline.detach();
+
+    _ = desk.sound().period(.microphone, 0.5);
+
+    for (desk.sound().period(.microphone, 0.5)) |sample| {
+        try testing.expectEqual(@as(f32, 0.5), sample);
+    }
+
+    desk.pipeline.mixer.deinit();
+}
+
+test "after a stall the effect drops rigby, and rigby attaches again on its own" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 10), 1e-3);
+
+    for (0..40) |_| {
+        for (desk.sound().period(.microphone, 0.5)) |sample| try testing.expect(sample <= 0.25);
+    }
+
+    try desk.pipeline.step();
+    try testing.expect(!desk.pipeline.streaming());
+
+    try desk.pipeline.step();
+    try testing.expect(desk.pipeline.streaming());
+    try testing.expectApproxEqAbs(@as(f32, 0.25), try desk.heard(.microphone, 10), 1e-3);
+}
+
+test "a microphone without the effect, or with a rate rigby cannot convert, keeps working" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const microphone = desk.sound().device_named(.microphone);
+
+    microphone.installed = false;
+    desk.pipeline.meter(true);
+    try desk.settle();
+    try desk.settle();
+    try testing.expect(!desk.pipeline.streaming());
+
+    desk.pipeline.meter(false);
+    try desk.settle();
+
+    microphone.installed = true;
+    microphone.format.rate = 47999;
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+    try testing.expect(!desk.pipeline.streaming());
+    try testing.expectEqual(@as(f32, 0.5), try desk.heard(.microphone, 2));
+}
+
+test "the monitor plays on the real speaker, and the echo reference listens to it" {
+    var settings = audio_denoised;
+
+    settings.echo_cancellation = true;
+
+    const desk = try Desk.create(settings, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const speaker = desk.sound().device_named(.speaker);
+
+    desk.sound().program_start(.microphone);
+    try desk.settle();
+    try testing.expectEqual(@as(u32, 1), speaker.endpoints.get(.monitor));
+    try testing.expectEqual(@as(u32, 0), speaker.endpoints.get(.endpoint));
+
+    desk.pipeline.monitor(true);
+    try desk.pipeline.step();
+    try testing.expectEqual(@as(u32, 0), speaker.endpoints.get(.monitor));
+    try testing.expectEqual(@as(u32, 1), speaker.endpoints.get(.endpoint));
+
+    _ = try desk.heard(.microphone, 10);
+    try testing.expect(speaker.written > 0);
+
+    desk.sound().default_set(.speaker_second);
+    try desk.pipeline.step();
+    try testing.expectEqual(@as(u32, 0), speaker.endpoints.get(.endpoint));
+
+    const second = desk.sound().device_named(.speaker_second);
+
+    try testing.expectEqual(@as(u32, 1), second.endpoints.get(.endpoint));
+}
+
+test "a session number survives the end of its recording" {
+    const desk = try Desk.create(audio_denoised, .{ .rate = 48000 });
+    defer desk.destroy();
+
+    const region = &desk.sound().device_named(.microphone).region;
+
+    try testing.expect(!duplex.running(region));
+
+    for (0..5) |_| {
+        desk.sound().program_start(.microphone);
+        try desk.settle();
+        try testing.expect(duplex.running(region));
+        try testing.expect(desk.pipeline.streaming());
+
+        desk.sound().program_stop(.microphone);
+        try desk.settle();
+        try testing.expect(!duplex.running(region));
+        try testing.expect(!desk.pipeline.streaming());
+    }
 }

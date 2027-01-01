@@ -17,6 +17,7 @@ pub const PlatformError = error{
     WaitFailed,
 };
 
+pub const FolderError = error{FolderUnavailable};
 pub const WaitError = error{WaitFailed};
 
 pub const Wait = struct {
@@ -50,6 +51,13 @@ pub const Consumers = union(enum) {
     pending,
 };
 
+pub const Coverage = enum(u8) {
+    unknown = 0,
+    covered = 1,
+    blocked = 2,
+    refused = 3,
+};
+
 pub const Device = struct {
     capture: bool,
     kind: Kind,
@@ -59,6 +67,7 @@ pub const Device = struct {
 
 pub const Fourcc = enum(u32) {
     mjpeg = fourcc_encode("MJPG"),
+    nv12 = fourcc_encode("NV12"),
     yuyv = fourcc_encode("YUYV"),
     _,
 };
@@ -103,21 +112,23 @@ pub const Write = enum {
     written,
 };
 
-pub const Descriptor = i32;
+pub const Descriptor = std.Io.File.Handle;
 pub const Devices = bounded.ArrayType(Device, device_count_max);
 pub const Modes = bounded.ArrayType(Mode, mode_count_max);
 pub const Name = bounded.BufferType(name_bytes_max);
 pub const Path = bounded.BufferType(path_bytes_max);
+pub const ProgramBuffer = [program_bytes_max]u8;
 pub const buffer_count: u32 = 4;
 pub const buffer_count_max: u32 = 32;
 pub const page_bytes = std.heap.page_size_min;
 pub const device_count_max: u32 = 16;
 pub const frame_height_max: u32 = 4096;
 pub const frame_width_max: u32 = 4096;
-pub const mode_count_max: u32 = 64;
-pub const name_bytes_max: u32 = 32;
+pub const mode_count_max: u32 = 256;
+pub const name_bytes_max: u32 = 64;
 pub const packed_bytes_per_pixel: u32 = 2;
-pub const path_bytes_max: u32 = 32;
+pub const path_bytes_max: u32 = 512;
+pub const program_bytes_max: u32 = 4096;
 
 comptime {
     assert(buffer_count >= 2);
@@ -125,7 +136,47 @@ comptime {
     assert(device_count_max >= 2);
     assert(mode_count_max > 0);
     assert(path_bytes_max >= "/dev/video63".len);
+    assert(program_bytes_max >= path_bytes_max);
     assert(frame_width_max * frame_height_max * packed_bytes_per_pixel <= 64 * 1024 * 1024);
+}
+
+pub fn descriptor_decode(encoded: u64) Descriptor {
+    assert(encoded <= std.math.maxInt(i64));
+
+    const result: Descriptor = switch (@typeInfo(Descriptor)) {
+        .int => @intCast(encoded),
+        .pointer => handle: {
+            assert(encoded != 0);
+
+            break :handle std.mem.bytesToValue(Descriptor, std.mem.asBytes(&encoded));
+        },
+        else => comptime unreachable,
+    };
+
+    assert(descriptor_valid(result));
+    assert(descriptor_encode(result) == encoded);
+
+    return result;
+}
+
+pub fn descriptor_encode(descriptor: Descriptor) u64 {
+    assert(descriptor_valid(descriptor));
+
+    return switch (@typeInfo(Descriptor)) {
+        .int => @intCast(descriptor),
+        .pointer => @intFromPtr(descriptor),
+        else => comptime unreachable,
+    };
+}
+
+pub fn descriptor_valid(descriptor: Descriptor) bool {
+    comptime assert(@sizeOf(@TypeOf(descriptor)) <= @sizeOf(u64));
+
+    return switch (@typeInfo(Descriptor)) {
+        .int => descriptor >= 0,
+        .pointer => @intFromPtr(descriptor) != std.math.maxInt(usize),
+        else => comptime unreachable,
+    };
 }
 
 pub fn fourcc_encode(text: *const [4]u8) u32 {
@@ -136,6 +187,15 @@ pub fn fourcc_encode(text: *const [4]u8) u32 {
     assert(result != 0);
 
     return result;
+}
+
+pub fn packed_black_fill(bytes: []u8) void {
+    assert(bytes.len > 0);
+    assert(bytes.len % 4 == 0);
+
+    const black = std.mem.readInt(u32, &.{ 16, 128, 16, 128 }, .little);
+
+    for (std.mem.bytesAsSlice(u32, bytes)) |*word| word.* = black;
 }
 
 pub fn packed_bytes(mode: *const Mode) u32 {
@@ -232,11 +292,19 @@ fn require_method(
 
 const testing = std.testing;
 
+test "a descriptor crosses to another process as an integer and comes back the same" {
+    const descriptor = std.Io.File.stdin().handle;
+
+    try testing.expect(descriptor_valid(descriptor));
+    try testing.expectEqual(descriptor, descriptor_decode(descriptor_encode(descriptor)));
+}
+
 test fourcc_encode {
     try testing.expectEqual(@as(u32, 0x56595559), fourcc_encode("YUYV"));
     try testing.expectEqual(@as(u32, 0x47504a4d), fourcc_encode("MJPG"));
     try testing.expectEqual(@as(u32, 0x56595559), @backingInt(Fourcc.yuyv));
     try testing.expectEqual(@as(u32, 0x47504a4d), @backingInt(Fourcc.mjpeg));
+    try testing.expectEqual(@as(u32, 0x3231564e), @backingInt(Fourcc.nv12));
 }
 
 test packed_bytes {

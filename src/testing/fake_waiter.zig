@@ -3,6 +3,7 @@ const std = @import("std");
 const platform = @import("../platform.zig");
 
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 
 const FakeWaiter = @This();
 
@@ -35,7 +36,7 @@ pub fn wait(
     assert(waiter.waits < std.math.maxInt(u32));
     assert(options.timeout_ms >= -1);
 
-    if (options.descriptor) |descriptor| assert(descriptor >= 0);
+    if (options.descriptor) |descriptor| assert(descriptor_valid(descriptor));
 
     waiter.waits += 1;
 

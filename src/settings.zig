@@ -1189,7 +1189,7 @@ fn strip_decode(strip: *Strip.Controls, microphone: *const Microphone) void {
 pub fn clip_folder_valid(text: []const u8) bool {
     if (text.len == 0) return false;
     if (text.len > ClipLibrary.directory_bytes_max) return false;
-    if (text[0] != '/') return false;
+    if (!std.Io.Dir.path.isAbsolute(text)) return false;
 
     for (text) |byte| {
         if (byte < 0x20) return false;

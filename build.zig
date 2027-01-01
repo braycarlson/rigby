@@ -1,22 +1,25 @@
 const std = @import("std");
 
+const duplex = @import("src/duplex.zig");
+const frame_mailbox = @import("src/frame_mailbox.zig");
 const manifest = @import("build.zig.zon");
 
 const assert = std.debug.assert;
 
+const Component = struct {
+    name: []const u8,
+    root: []const u8,
+    version: u32,
+};
+
 const Context = struct {
     bounded: *std.Build.Module,
     builder: *std.Build,
-    ghost_dependency: *std.Build.Dependency,
-    ghost_host: *std.Build.Module,
-    ghost_target: *std.Build.Module,
     manifest: *std.Build.Module,
-    mantra: *std.Build.Module,
     melos: *std.Build.Module,
     reincarnation: *std.Build.Module,
     snapshot_options: *std.Build.Module,
     toml: *std.Build.Module,
-    umbra: *std.Build.Module,
     filters: []const []const u8,
     kernels_half: std.Build.LazyPath,
     kernels_single: std.Build.LazyPath,
@@ -25,6 +28,13 @@ const Context = struct {
     steps: Steps,
     strip: bool,
     target: std.Build.ResolvedTarget,
+};
+
+const Platform = struct {
+    ghost: *std.Build.Dependency,
+    mantra: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    umbra: *std.Build.Dependency,
 };
 
 const Steps = struct {
@@ -47,6 +57,7 @@ const Steps = struct {
     test_model: *std.Build.Step,
     test_tidy: *std.Build.Step,
     test_unit: *std.Build.Step,
+    test_windows: *std.Build.Step,
 };
 
 const Suite = enum {
@@ -99,6 +110,13 @@ const Suite = enum {
             .unit => test_shards_unit,
         };
     }
+};
+
+const PlatformSuite = struct {
+    link_libc: bool,
+    name: []const u8,
+    os: std.Target.Os.Tag,
+    root: []const u8,
 };
 
 const Asset = struct {
@@ -166,7 +184,18 @@ const pictures = [_]Asset{
     .{ .name = "look_sample", .path = "assets/look_sample.jpg" },
 };
 
+const supported_targets = [_]std.Target.Query{
+    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
+    .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
+};
+
 const bench_root = "src/bench.zig";
+
+const components = [_]Component{
+    .{ .name = "camera", .root = "src/camera_library.zig", .version = frame_mailbox.version },
+    .{ .name = "sound", .root = "src/effect_library.zig", .version = duplex.version },
+};
+
 const evaluation_root = "src/evaluation.zig";
 const format_paths = [_][]const u8{ "build.zig", "src", "tools/test_runner.zig" };
 const fuzz_root = "src/fuzz_tests.zig";
@@ -190,15 +219,26 @@ const licenses = [_][]const u8{
 
 const linux_tests_root = "src/linux_tests.zig";
 const main_root = "src/main.zig";
+
+const platform_suites = [_]PlatformSuite{
+    .{ .link_libc = false, .name = "linux", .os = .linux, .root = linux_tests_root },
+    .{ .link_libc = true, .name = "linux-libc", .os = .linux, .root = linux_tests_root },
+    .{ .link_libc = true, .name = "windows", .os = .windows, .root = windows_tests_root },
+};
+
 const test_runner_path = "tools/test_runner.zig";
 const test_shards_model: u32 = 4;
 const test_shards_unit: u32 = 12;
 const timing_root = "src/timing_tests.zig";
+const windows_tests_root = "src/windows_tests.zig";
 
 comptime {
     assert(format_paths.len == 3);
     assert(licenses.len == 12);
     assert(std.mem.endsWith(u8, linux_tests_root, "_tests.zig"));
+    assert(std.mem.endsWith(u8, windows_tests_root, "_tests.zig"));
+    assert(platform_suites.len == 3);
+    assert(supported_targets.len == 2);
     assert(test_shards_model > 0);
     assert(test_shards_unit > 0);
 }
@@ -244,9 +284,12 @@ pub fn build(builder: *std.Build) void {
 
     assert(context.filters.len < 64);
 
-    add_desktop_files(&context);
     add_format(&context);
     add_licenses(&context);
+
+    if (target.result.os.tag == .linux) add_desktop_files(&context);
+
+    if (target.result.os.tag == .windows) add_components(&context);
 
     const main = add_main(&context);
 
@@ -257,11 +300,12 @@ pub fn build(builder: *std.Build) void {
     add_suite(&context, .{ .main = main, .suite = .unit });
     add_tidy_tests(&context);
     add_snapshots(&context);
-    add_linux_tests(&context);
+    add_platform_tests(&context);
     add_fuzz(&context);
     add_bench(&context);
     add_bench_cpu(&context);
     add_evaluation(&context);
+    add_check_targets(&context);
 
     context.steps.continuous_integration.dependOn(context.steps.check);
     context.steps.continuous_integration.dependOn(context.steps.test_all);
@@ -291,18 +335,6 @@ fn context_declare(builder: *std.Build, options: *const ContextOptions) Context 
     snapshot_off.addOption(bool, "save", false);
     snapshot_off.addOption([]const u8, "directory", options.snapshot_directory);
 
-    const ghost_target = builder.dependency("ghost", .{
-        .optimize = options.optimize,
-        .strip = options.strip,
-        .target = options.target,
-    });
-
-    const ghost_host = builder.dependency("ghost", .{
-        .optimize = options.optimize,
-        .strip = options.strip,
-        .target = builder.graph.host,
-    });
-
     const dependency_options: struct {} = .{};
     const bounded = builder.dependency("bounded", dependency_options);
     const melos = builder.dependency("melos", dependency_options);
@@ -312,22 +344,11 @@ fn context_declare(builder: *std.Build, options: *const ContextOptions) Context 
     return .{
         .bounded = bounded.module("bounded"),
         .builder = builder,
-        .ghost_dependency = ghost_target,
-        .ghost_host = ghost_host.module("ghost"),
-        .ghost_target = ghost_target.module("ghost"),
         .manifest = manifest_options.createModule(),
-        .mantra = builder.dependency("mantra", .{
-            .optimize = options.optimize,
-            .target = options.target,
-        }).module("mantra"),
         .melos = melos.module("melos"),
         .reincarnation = reincarnation.module("reincarnation"),
         .snapshot_options = snapshot_off.createModule(),
         .toml = toml.module("toml"),
-        .umbra = builder.dependency("umbra", .{
-            .optimize = options.optimize,
-            .target = options.target,
-        }).module("umbra"),
         .filters = options.filters,
         .kernels_half = kernels(builder, .half),
         .kernels_single = kernels(builder, .single),
@@ -336,6 +357,30 @@ fn context_declare(builder: *std.Build, options: *const ContextOptions) Context 
         .steps = steps_declare(builder),
         .strip = options.strip,
         .target = options.target,
+    };
+}
+
+fn platform_of(context: *const Context, target: std.Build.ResolvedTarget) Platform {
+    assert(target.result.ptrBitWidth() == 64);
+    assert(context.filters.len < 64);
+
+    const builder = context.builder;
+
+    return .{
+        .ghost = builder.dependency("ghost", .{
+            .optimize = context.optimize,
+            .strip = context.strip,
+            .target = target,
+        }),
+        .mantra = builder.dependency("mantra", .{
+            .optimize = context.optimize,
+            .target = target,
+        }),
+        .target = target,
+        .umbra = builder.dependency("umbra", .{
+            .optimize = context.optimize,
+            .target = target,
+        }),
     };
 }
 
@@ -368,13 +413,20 @@ fn steps_declare(builder: *std.Build) Steps {
         .test_fake = builder.step("test:fake", "Run the end to end tests against the fake backend"),
         .test_format = builder.step("test:fmt", "Check that every source file is formatted"),
         .test_gpu = builder.step("test:gpu", "Run the networks on the NVIDIA GPU"),
-        .test_linux = builder.step("test:linux", "Run the Linux backend tests on a Linux host"),
+        .test_linux = builder.step(
+            "test:linux",
+            "Run the Linux backend tests, or build them into zig-out/test on another host",
+        ),
         .test_model = builder.step(
             "test:model",
             "Compare the networks with their reference outputs",
         ),
         .test_tidy = builder.step("test:tidy", "Run the style and layout tidy checks"),
         .test_unit = builder.step("test:unit", "Run the unit tests and the tidy check"),
+        .test_windows = builder.step(
+            "test:windows",
+            "Run the Windows backend tests, or build them into zig-out/test on another host",
+        ),
     };
 
     assert(result.check != result.test_all);
@@ -445,13 +497,16 @@ fn add_format(context: *const Context) void {
     context.steps.test_all.dependOn(&format.step);
 }
 
-fn add_main(context: *const Context) *std.Build.Step.Compile {
-    assert(context.steps.run != context.steps.check);
+fn main_executable(
+    context: *const Context,
+    target: std.Build.ResolvedTarget,
+) *std.Build.Step.Compile {
+    assert(target.result.ptrBitWidth() == 64);
     assert(std.mem.endsWith(u8, main_root, ".zig"));
 
     const module = context.builder.createModule(.{
         .root_source_file = context.builder.path(main_root),
-        .target = context.target,
+        .target = target,
         .optimize = context.optimize,
         .strip = context.strip,
         .omit_frame_pointer = context.strip,
@@ -460,15 +515,33 @@ fn add_main(context: *const Context) *std.Build.Step.Compile {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_target,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, target),
         .snapshot_options = context.snapshot_options,
     });
 
     module.addImport("manifest", context.manifest);
 
-    const main = context.builder.addExecutable(.{ .name = "rigby", .root_module = module });
+    const result = context.builder.addExecutable(.{ .name = "rigby", .root_module = module });
 
+    if (target.result.os.tag == .windows) {
+        result.subsystem = .windows;
+
+        module.addWin32ResourceFile(.{
+            .file = context.builder.path("rigby.rc"),
+            .flags = &.{},
+            .include_paths = &.{},
+        });
+    }
+
+    return result;
+}
+
+fn add_main(context: *const Context) *std.Build.Step.Compile {
+    assert(context.steps.run != context.steps.check);
+    assert(context.target.result.ptrBitWidth() == 64);
+
+    const main = main_executable(context, context.target);
     const run = context.builder.addRunArtifact(main);
 
     context.builder.installArtifact(main);
@@ -477,6 +550,65 @@ fn add_main(context: *const Context) *std.Build.Step.Compile {
     context.steps.run.dependOn(&run.step);
 
     return main;
+}
+
+fn add_check_targets(context: *const Context) void {
+    assert(supported_targets.len > 1);
+    assert(context.steps.check != context.steps.test_all);
+
+    for (supported_targets) |query| {
+        const target = context.builder.resolveTargetQuery(query);
+
+        if (target.result.os.tag == context.target.result.os.tag) continue;
+
+        context.steps.check.dependOn(&main_executable(context, target).step);
+
+        if (target.result.os.tag != .windows) continue;
+
+        for (components) |component| {
+            context.steps.check.dependOn(&component_library(context, &component, target).step);
+        }
+    }
+}
+
+fn component_library(
+    context: *const Context,
+    component: *const Component,
+    target: std.Build.ResolvedTarget,
+) *std.Build.Step.Compile {
+    assert(component.version > 0);
+    assert(target.result.os.tag == .windows);
+
+    const module = context.builder.createModule(.{
+        .root_source_file = context.builder.path(component.root),
+        .target = target,
+        .optimize = .safe,
+        .strip = true,
+        .imports = &.{.{ .name = "bounded", .module = context.bounded }},
+    });
+
+    return context.builder.addLibrary(.{
+        .linkage = .dynamic,
+        .name = context.builder.fmt("rigby-{s}-{d}", .{ component.name, component.version }),
+        .root_module = module,
+    });
+}
+
+fn add_components(context: *const Context) void {
+    assert(components.len == 2);
+    assert(context.target.result.os.tag == .windows);
+
+    for (components) |component| {
+        const library = component_library(context, &component, context.target);
+
+        const install = context.builder.addInstallArtifact(library, .{
+            .implib_dir = .disabled,
+            .pdb_dir = .disabled,
+        });
+
+        context.builder.getInstallStep().dependOn(&install.step);
+        context.steps.check.dependOn(&library.step);
+    }
 }
 
 fn add_desktop_files(context: *const Context) void {
@@ -525,7 +657,7 @@ fn add_licenses(context: *const Context) void {
     }
 
     const license = builder.addInstallFileWithDir(
-        context.ghost_dependency.path("LICENSE"),
+        platform_of(context, context.target).ghost.path("LICENSE"),
         .prefix,
         "share/licenses/rigby/ghost-license.txt",
     );
@@ -554,8 +686,8 @@ fn add_suite(context: *const Context, request: SuiteRequest) void {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_host,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, context.builder.graph.host),
         .snapshot_options = context.snapshot_options,
     });
 
@@ -683,8 +815,8 @@ fn add_bench(context: *const Context) void {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_host,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, context.builder.graph.host),
         .snapshot_options = context.snapshot_options,
     });
 
@@ -733,41 +865,87 @@ fn bench_cpu_executable(
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_host,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, context.builder.graph.host),
         .snapshot_options = context.snapshot_options,
     });
 
     return context.builder.addExecutable(.{ .name = "bench", .root_module = module });
 }
 
-fn add_linux_tests(context: *const Context) void {
+fn add_platform_tests(context: *const Context) void {
     assert(context.filters.len < 64);
-    assert(context.steps.test_linux != context.steps.test_all);
+    assert(context.steps.test_linux != context.steps.test_windows);
 
-    for ([_]bool{ false, true }) |link_libc| {
-        const module = context.builder.createModule(.{
-            .root_source_file = context.builder.path(linux_tests_root),
-            .target = context.builder.graph.host,
-            .optimize = context.optimize,
-            .link_libc = link_libc,
-            .imports = &.{.{ .name = "bounded", .module = context.bounded }},
-        });
+    const host = context.builder.graph.host;
 
-        const compiled = context.builder.addTest(.{
-            .filters = context.filters,
-            .name = if (link_libc) "linux-libc" else "linux",
-            .root_module = module,
-        });
+    for (platform_suites) |suite| {
+        if (suite.os == host.result.os.tag) {
+            add_platform_suite(context, &suite, host);
 
-        const run = context.builder.addRunArtifact(compiled);
+            continue;
+        }
 
-        run.setCwd(context.builder.path("."));
+        for (supported_targets) |query| {
+            if (query.os_tag != suite.os) continue;
 
-        context.steps.check.dependOn(&compiled.step);
-        context.steps.test_linux.dependOn(&run.step);
-        context.steps.test_all.dependOn(&run.step);
+            add_platform_suite(context, &suite, context.builder.resolveTargetQuery(query));
+        }
     }
+}
+
+fn add_platform_suite(
+    context: *const Context,
+    suite: *const PlatformSuite,
+    target: std.Build.ResolvedTarget,
+) void {
+    assert(suite.os == target.result.os.tag);
+    assert(std.mem.endsWith(u8, suite.root, "_tests.zig"));
+
+    const builder = context.builder;
+
+    const module = builder.createModule(.{
+        .root_source_file = builder.path(suite.root),
+        .target = target,
+        .optimize = context.optimize,
+        .link_libc = suite.link_libc,
+        .imports = &.{.{ .name = "bounded", .module = context.bounded }},
+    });
+
+    add_imports(context, module, &.{
+        .platform = platform_of(context, target),
+        .snapshot_options = context.snapshot_options,
+    });
+
+    const compiled = builder.addTest(.{
+        .filters = context.filters,
+        .name = suite.name,
+        .root_module = module,
+    });
+
+    const step = switch (suite.os) {
+        .linux => context.steps.test_linux,
+        .windows => context.steps.test_windows,
+        else => unreachable,
+    };
+
+    context.steps.check.dependOn(&compiled.step);
+
+    if (suite.os != builder.graph.host.result.os.tag) {
+        const install = builder.addInstallArtifact(compiled, .{
+            .dest_dir = .{ .override = .{ .custom = "test" } },
+        });
+
+        step.dependOn(&install.step);
+
+        return;
+    }
+
+    const run = builder.addRunArtifact(compiled);
+
+    run.setCwd(builder.path("."));
+    step.dependOn(&run.step);
+    context.steps.test_all.dependOn(&run.step);
 }
 
 fn add_fuzz(context: *const Context) void {
@@ -785,8 +963,8 @@ fn add_fuzz(context: *const Context) void {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_host,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, context.builder.graph.host),
         .snapshot_options = context.snapshot_options,
     });
 
@@ -821,8 +999,8 @@ fn add_evaluation(context: *const Context) void {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_target,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, context.target),
         .snapshot_options = context.snapshot_options,
     });
 
@@ -834,7 +1012,7 @@ fn add_evaluation(context: *const Context) void {
 }
 
 const ExtraImports = struct {
-    ghost: *std.Build.Module,
+    platform: Platform,
     snapshot_options: *std.Build.Module,
 };
 
@@ -857,8 +1035,8 @@ fn add_snapshots(context: *const Context) void {
         .imports = &.{.{ .name = "bounded", .module = context.bounded }},
     });
 
-    add_imports(context, module, .{
-        .ghost = context.ghost_host,
+    add_imports(context, module, &.{
+        .platform = platform_of(context, builder.graph.host),
         .snapshot_options = snapshot_on.createModule(),
     });
 
@@ -878,8 +1056,9 @@ fn add_snapshots(context: *const Context) void {
 fn add_imports(
     context: *const Context,
     module: *std.Build.Module,
-    extras: ExtraImports,
+    extras: *const ExtraImports,
 ) void {
+    assert(extras.platform.ghost != extras.platform.umbra);
     assert(fonts.len == 3);
     assert(emoji.len == 32);
     assert(branding.len == 3);
@@ -891,13 +1070,13 @@ fn add_imports(
 
     module.addAnonymousImport("kernels_half.ptx", .{ .root_source_file = half });
     module.addAnonymousImport("kernels_single.ptx", .{ .root_source_file = single });
-    module.addImport("ghost", extras.ghost);
-    module.addImport("mantra", context.mantra);
+    module.addImport("ghost", extras.platform.ghost.module("ghost"));
+    module.addImport("mantra", extras.platform.mantra.module("mantra"));
     module.addImport("melos", context.melos);
     module.addImport("reincarnation", context.reincarnation);
     module.addImport("snapshot_options", extras.snapshot_options);
     module.addImport("toml", context.toml);
-    module.addImport("umbra", context.umbra);
+    module.addImport("umbra", extras.platform.umbra.module("umbra"));
 
     for (branding ++ emoji ++ fonts ++ pictures) |asset| {
         const source = context.builder.path(asset.path);

@@ -15,6 +15,7 @@ const Conversion = engine.Conversion;
 const LogMel = engine.Conversion.LogMel;
 const Shared = platform.Native.Shared;
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 const log = std.log.scoped(.audio);
 const testing = std.testing;
 
@@ -49,7 +50,7 @@ pub const Options = struct {
 };
 
 pub const Start = struct {
-    descriptor: i32,
+    descriptor: u64,
     model: Path,
     parts: u32,
     size: u64,
@@ -112,7 +113,7 @@ const Server = struct {
     timer: engine.Device.Timer,
 
     fn init(server: *Server, allocator: Allocator, start: *const Start) !void {
-        assert(start.descriptor >= 0);
+        assert(start.model.count() > 0);
         assert(start.parts >= 1);
 
         if (start.size != shared_bytes) return error.LayoutMismatch;
@@ -121,7 +122,9 @@ const Server = struct {
         server.clipping.loaded = false;
         server.parts = start.parts;
 
-        try server.shared.open(start.descriptor, start.size);
+        const descriptor = platform.interface.descriptor_decode(start.descriptor);
+
+        try server.shared.open(descriptor, start.size);
         errdefer server.shared.deinit();
 
         try server.networks_load(start.model.slice());
@@ -419,7 +422,7 @@ pub fn init(process: *Process, options: *const Options) Error!Ready {
     };
 
     const start: Start = .{
-        .descriptor = process.shared.descriptor,
+        .descriptor = platform.interface.descriptor_encode(process.shared.descriptor),
         .model = model,
         .parts = options.parts,
         .size = shared_bytes,
@@ -435,7 +438,7 @@ pub fn init(process: *Process, options: *const Options) Error!Ready {
 }
 
 pub fn deinit(process: *Process) void {
-    assert(process.shared.descriptor >= 0);
+    assert(descriptor_valid(process.shared.descriptor));
     assert(process.shared.memory.len == shared_bytes);
 
     process.reap();
@@ -512,7 +515,7 @@ fn kept_of(memory: []align(Shared.page_bytes) u8) *[kept_samples]f32 {
 }
 
 fn spawn(process: *Process, program: []const u8) Error!void {
-    assert(process.shared.descriptor >= 0);
+    assert(descriptor_valid(process.shared.descriptor));
     assert(program.len > 0);
 
     const argv = [_][]const u8{ program, argument };
@@ -522,7 +525,7 @@ fn spawn(process: *Process, program: []const u8) Error!void {
         .handle = process.shared.descriptor,
     };
 
-    process.child = std.process.spawn(process.io, .{
+    process.child = child_module.spawn(process.io, &.{
         .argv = &argv,
         .inherit_files = &.{shared_file},
         .stderr = .inherit,

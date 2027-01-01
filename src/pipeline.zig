@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Histogram = @import("histogram.zig");
 const jpeg = @import("jpeg.zig");
+const nv12 = @import("nv12.zig");
 const platform = @import("platform.zig");
 const Preview = @import("preview.zig");
 const Shutter = @import("shutter.zig");
@@ -154,6 +155,7 @@ pub const frame_rate_target: u32 = 30;
 pub const options_bytes_max: u32 = 128;
 pub const output_name_default = "rigby";
 pub const output_alignment: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
+pub const placeholder_fill = interface.packed_black_fill;
 pub const step_count_max: u64 = 1 << 48;
 pub const still_frames_min: u32 = 8;
 pub const target_default: Extent = .{ .height = 720, .width = 1280 };
@@ -162,12 +164,14 @@ const frame_bytes_max: u32 = interface.frame_width_max * interface.frame_height_
     interface.packed_bytes_per_pixel;
 
 const memory_bytes: u32 = buffers_count * frame_bytes_max;
+const rate_tolerance_per_mille: u32 = 2;
 
 comptime {
     assert(ahead_chain_max >= 2);
     assert(consumer_events_drain_max > 0);
     assert(frame_rate_target > 0);
     assert(memory_bytes % output_alignment.toByteUnits() == 0);
+    assert(rate_tolerance_per_mille < 1000);
     assert(step_count_max > 0);
     assert(still_frames_min >= 2);
     assert(still_frames_min <= frame_rate_target);
@@ -785,8 +789,10 @@ pub fn PipelineType(comptime Platform: type, comptime Processor: type) type {
 
             const picture: []const u8 = switch (pipeline.mode.format) {
                 .yuyv => if (frame.bytes.len < bytes) return .dropped else frame.bytes[0..bytes],
-                .mjpeg => pipeline.frame_decode(frame, pipeline.decode_target(bytes)) orelse {
-                    return .dropped;
+                .mjpeg, .nv12 => decoded: {
+                    const target = pipeline.decode_target(bytes);
+
+                    break :decoded pipeline.frame_decode(frame, target) orelse return .dropped;
                 },
                 _ => unreachable,
             };
@@ -851,23 +857,51 @@ pub fn PipelineType(comptime Platform: type, comptime Processor: type) type {
         }
 
         fn frame_decode(pipeline: *Pipeline, frame: *const Frame, target: []u8) ?[]const u8 {
-            assert(pipeline.mode.format == .mjpeg);
+            assert(pipeline.mode.format != .yuyv);
             assert(target.len == interface.packed_bytes(&pipeline.mode));
 
             const start = std.Io.Clock.awake.now(pipeline.io);
 
-            const image = pipeline.decoder.decode(frame.bytes, target) catch |err| {
-                log.debug("frame {d} failed to decode: {t}", .{ frame.sequence, err });
-
-                return null;
+            const decoded = switch (pipeline.mode.format) {
+                .mjpeg => pipeline.frame_decompress(frame, target),
+                .nv12 => pipeline.frame_pack(frame, target),
+                .yuyv, _ => unreachable,
             };
+
+            if (!decoded) return null;
 
             pipeline.timings.decode.record(pipeline.elapsed_of(start));
 
-            if (image.width != pipeline.mode.width) return null;
-            if (image.height != pipeline.mode.height) return null;
-
             return target;
+        }
+
+        fn frame_decompress(pipeline: *Pipeline, frame: *const Frame, target: []u8) bool {
+            assert(pipeline.mode.format == .mjpeg);
+            assert(target.len == interface.packed_bytes(&pipeline.mode));
+
+            const image = pipeline.decoder.decode(frame.bytes, target) catch |err| {
+                log.debug("frame {d} failed to decode: {t}", .{ frame.sequence, err });
+
+                return false;
+            };
+
+            if (image.width != pipeline.mode.width) return false;
+
+            return image.height == pipeline.mode.height;
+        }
+
+        fn frame_pack(pipeline: *const Pipeline, frame: *const Frame, target: []u8) bool {
+            assert(pipeline.mode.format == .nv12);
+            assert(target.len == interface.packed_bytes(&pipeline.mode));
+
+            const mode = &pipeline.mode;
+            const extent: nv12.Extent = .{ .height = mode.height, .width = mode.width };
+
+            if (frame.bytes.len < nv12.frame_bytes(extent)) return false;
+
+            nv12.pack(frame.bytes, target, extent);
+
+            return true;
         }
 
         fn frame_process(pipeline: *Pipeline, delivery: *const Delivery) ?[]const u8 {
@@ -934,7 +968,7 @@ pub fn PipelineType(comptime Platform: type, comptime Processor: type) type {
             assert(pipeline.ahead == null);
             assert(pipeline.state == .streaming);
 
-            if (pipeline.mode.format != .mjpeg) return false;
+            if (pipeline.mode.format == .yuyv) return false;
 
             const take = pipeline.platform.camera_take() catch |err| {
                 log.debug("the camera gave no frame while the effects ran: {t}", .{err});
@@ -1104,8 +1138,18 @@ pub fn mode_supported(mode: *const Mode) bool {
 
     return switch (mode.format) {
         .mjpeg, .yuyv => true,
+        .nv12 => mode.height % 2 == 0,
         _ => false,
     };
+}
+
+pub fn mode_fast(mode: *const Mode) bool {
+    assert(mode.width > 0);
+    assert(mode.interval.denominator > 0);
+
+    if (!mode_supported(mode)) return false;
+
+    return rate_reaches(&mode.interval, frame_rate_target);
 }
 
 pub fn mode_better(contest: *const Contest) bool {
@@ -1133,7 +1177,9 @@ pub fn mode_better(contest: *const Contest) bool {
         return candidate_area < incumbent_area;
     }
 
-    if (candidate.format != incumbent.format) return candidate.format == .yuyv;
+    if (candidate.format != incumbent.format) {
+        return decoding_cost(candidate.format) < decoding_cost(incumbent.format);
+    }
 
     return interval_shorter(
         .{ .candidate = &candidate.interval, .incumbent = &incumbent.interval },
@@ -1167,16 +1213,6 @@ pub fn output_mode(mode: *const Mode) Mode {
     return result;
 }
 
-pub fn placeholder_fill(bytes: []u8) void {
-    assert(bytes.len > 0);
-    assert(bytes.len % 4 == 0);
-
-    const black = std.mem.readInt(u32, &.{ 16, 128, 16, 128 }, .little);
-    const words = std.mem.bytesAsSlice(u32, bytes);
-
-    @memset(words, black);
-}
-
 fn fits(mode: *const Mode, target: Extent) bool {
     assert(mode.width > 0);
     assert(target.width > 0);
@@ -1193,11 +1229,29 @@ fn area(mode: *const Mode) u64 {
     return @as(u64, mode.width) * mode.height;
 }
 
+fn decoding_cost(format: interface.Fourcc) u32 {
+    assert(@backingInt(format) != 0);
+
+    const result: u32 = switch (format) {
+        .yuyv => 0,
+        .nv12 => 1,
+        .mjpeg => 2,
+        _ => unreachable,
+    };
+
+    assert(result < 3);
+
+    return result;
+}
+
 fn rate_reaches(interval: *const Interval, rate: u32) bool {
     assert(interval.denominator > 0);
     assert(rate > 0);
 
-    return @as(u64, interval.numerator) * rate <= interval.denominator;
+    const given = @as(u64, interval.denominator) * (1000 + rate_tolerance_per_mille);
+    const needed = @as(u64, interval.numerator) * rate * 1000;
+
+    return needed <= given;
 }
 
 fn interval_shorter(contest: IntervalContest) bool {
@@ -1282,6 +1336,46 @@ test "a packed mode beats a compressed mode of the same size" {
     const chosen = mode_choose(&modes, .{ .height = 480, .width = 640 }).?;
 
     try testing.expectEqual(interface.Fourcc.yuyv, chosen.format);
+}
+
+test "a planar mode costs more than a packed mode and less than a compressed mode" {
+    const shapes = [_]Shape{
+        .{ .format = .yuyv, .height = 480, .rate = 30, .width = 640 },
+        .{ .format = .nv12, .height = 480, .rate = 30, .width = 640 },
+        .{ .format = .mjpeg, .height = 480, .rate = 30, .width = 640 },
+    };
+
+    for (shapes[0 .. shapes.len - 1], shapes[1..]) |cheaper, dearer| {
+        const modes = modes_make(&.{ mode_make(dearer), mode_make(cheaper) });
+        const chosen = mode_choose(&modes, .{ .height = 480, .width = 640 }).?;
+
+        try testing.expectEqual(cheaper.format, chosen.format);
+    }
+
+    const odd = mode_make(.{ .format = .nv12, .height = 481, .rate = 30, .width = 640 });
+
+    try testing.expect(!mode_supported(&odd));
+}
+
+test "the broadcast rates count as the whole rates they stand for" {
+    const rates = [_]struct { denominator: u32, fast: bool, numerator: u32 }{
+        .{ .denominator = 30, .fast = true, .numerator = 1 },
+        .{ .denominator = 30_000, .fast = true, .numerator = 1001 },
+        .{ .denominator = 60_000, .fast = true, .numerator = 1001 },
+        .{ .denominator = 10_000_000, .fast = true, .numerator = 333_333 },
+        .{ .denominator = 10_000_000, .fast = true, .numerator = 333_667 },
+        .{ .denominator = 29, .fast = false, .numerator = 1 },
+        .{ .denominator = 25, .fast = false, .numerator = 1 },
+        .{ .denominator = 24_000, .fast = false, .numerator = 1001 },
+    };
+
+    for (rates) |rate| {
+        var mode = mode_make(.{ .format = .yuyv, .height = 480, .rate = 30, .width = 640 });
+
+        mode.interval = .{ .denominator = rate.denominator, .numerator = rate.numerator };
+
+        try testing.expectEqual(rate.fast, mode_fast(&mode));
+    }
 }
 
 test "the smallest mode above the target wins when nothing fits" {

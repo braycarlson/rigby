@@ -1,6 +1,9 @@
 const std = @import("std");
 
+const platform = @import("../platform.zig");
+
 const assert = std.debug.assert;
+const descriptor_valid = platform.interface.descriptor_valid;
 
 const Central = std.zip.CentralDirectoryFileHeader;
 const End = std.zip.EndRecord;
@@ -98,7 +101,7 @@ pub const Directory = struct {
     };
 
     pub fn read(file: File, io: std.Io, buffer: []u8) Directory.Error!Directory {
-        assert(file.handle >= 0);
+        assert(descriptor_valid(file.handle));
         assert(buffer.len >= directory_bytes_max);
 
         const length = file.length(io) catch return error.ReadFailed;
@@ -455,7 +458,7 @@ fn zip64_field(extra: []const u8) ?[]const u8 {
 }
 
 fn read_exact(file: File, io: std.Io, target: []u8, offset: u64) Directory.Error!void {
-    assert(file.handle >= 0);
+    assert(descriptor_valid(file.handle));
     assert(target.len > 0);
     assert(offset <= file_bytes_max);
 

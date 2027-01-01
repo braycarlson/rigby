@@ -32,6 +32,7 @@ const Mode = enum {
     install,
     launch,
     probe,
+    restore,
     update,
     voice,
     window,
@@ -70,6 +71,7 @@ const Storage = struct {
 
 const activation_variable = "XDG_ACTIVATION_TOKEN";
 const application_name = "rigby";
+const arguments_install: u32 = 4;
 const background_argument = "--background";
 const clips_directory_name = "voices";
 const development_directory = "models";
@@ -77,7 +79,7 @@ const exit_failure: u8 = 1;
 const exit_reserved_first: u8 = 126;
 const install_seconds_max: u32 = 4 * 60 * 60;
 const models_directory_name = "models";
-const service_unit = "rigby.service";
+const restore_argument = "--restore-devices";
 const startup_variable = "DESKTOP_STARTUP_ID";
 const update_key = "f4d76e4d6440e98e0b5c9c473d1be799ac5afd1de5b7b3f66126509db45300b8";
 const update_releases = "https://github.com/braycarlson/rigby/releases";
@@ -90,14 +92,9 @@ const update_settings: reincarnation.Settings = .{
     .version = manifest.version,
 };
 
-const system_directories = [_][]const u8{
-    "/usr/local/share/rigby/models",
-    "/usr/share/rigby/models",
-};
-
 comptime {
+    assert(arguments_install > 1);
     assert(install_seconds_max > 0);
-    assert(service_unit.len > 0);
     assert(update_key.len == 64);
 }
 
@@ -110,11 +107,13 @@ pub fn main(init: std.process.Init) u8 {
 
     defer std.heap.page_allocator.destroy(storage);
 
-    const mode = mode_of(init.minimal.args);
+    const arguments = init.minimal.args.toSlice(init.arena.allocator()) catch return exit_failure;
+    const mode = mode_of(arguments);
 
     const status: u8 = switch (mode) {
-        .install => @backingInt(install(storage, &init)),
+        .install => @backingInt(install(storage, &init, arguments)),
         .probe => probe(&init),
+        .restore => restore(&init),
         .update => @backingInt(update(storage, &init, manifest.version)),
         .background, .gpu, .launch, .voice, .window => status: {
             const exit = run(storage, &init, mode) catch |err| {
@@ -136,9 +135,10 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn run(storage: *Storage, init: *const std.process.Init, mode: Mode) !Core.Exit {
-    assert(init.minimal.args.vector.len > 0);
-    assert(mode == mode_of(init.minimal.args));
+    assert(mode != .install);
     assert(mode != .probe);
+    assert(mode != .restore);
+    assert(mode != .update);
 
     switch (mode) {
         .background => return background(storage, init),
@@ -148,7 +148,7 @@ fn run(storage: *Storage, init: *const std.process.Init, mode: Mode) !Core.Exit 
             try GPUProcess.main(&storage.gpu, init.io, std.heap.page_allocator);
         },
         .launch => return launch(storage, init),
-        .install, .probe, .update => unreachable,
+        .install, .probe, .restore, .update => unreachable,
         .voice => {
             child_prepare();
 
@@ -177,19 +177,19 @@ fn child_prepare() void {
     };
 }
 
-fn mode_of(arguments: std.process.Args) Mode {
-    assert(arguments.vector.len > 0);
+fn mode_of(arguments: []const [:0]const u8) Mode {
     assert(background_argument.len > 2);
 
-    if (arguments.vector.len < 2) return .launch;
+    if (arguments.len < 2) return .launch;
 
-    const argument = std.mem.span(arguments.vector[1]);
+    const argument = arguments[1];
 
     if (std.mem.eql(u8, argument, background_argument)) return .background;
     if (std.mem.eql(u8, argument, reincarnation.probe_argument)) return .probe;
     if (std.mem.eql(u8, argument, GPUProcess.argument)) return .gpu;
     if (std.mem.eql(u8, argument, installer.argument)) return .install;
     if (std.mem.eql(u8, argument, updater.argument)) return .update;
+    if (std.mem.eql(u8, argument, restore_argument)) return .restore;
     if (std.mem.eql(u8, argument, audio.Converter.Process.argument)) return .voice;
     if (std.mem.eql(u8, argument, channel.window_argument)) return .window;
 
@@ -198,7 +198,7 @@ fn mode_of(arguments: std.process.Args) Mode {
 
 fn background(storage: *Storage, init: *const std.process.Init) !Core.Exit {
     assert(init.minimal.args.vector.len > 1);
-    assert(std.mem.eql(u8, std.mem.span(init.minimal.args.vector[1]), background_argument));
+    assert(storage.state.len == umbra.limits.path_bytes_max);
 
     const instance = instance_find(storage, init.io) orelse {
         return primary(storage, init, .{ .instance = null, .show = false });
@@ -213,7 +213,7 @@ fn background(storage: *Storage, init: *const std.process.Init) !Core.Exit {
 
 fn launch(storage: *Storage, init: *const std.process.Init) !Core.Exit {
     assert(init.minimal.args.vector.len > 0);
-    assert(service_unit.len > 0);
+    assert(storage.state.len == umbra.limits.path_bytes_max);
 
     const instance = instance_find(storage, init.io) orelse {
         return primary(storage, init, .{ .instance = null, .show = true });
@@ -244,22 +244,41 @@ fn probe(init: *const std.process.Init) u8 {
     return 0;
 }
 
+fn restore(init: *const std.process.Init) u8 {
+    assert(init.minimal.args.vector.len > 1);
+    assert(restore_argument.len > 0);
+
+    platform.Native.log_open(init.environ_map);
+
+    platform.Native.devices_restore() catch |err| {
+        log.err("the sound devices were not restored: {t}", .{err});
+
+        return exit_failure;
+    };
+
+    log.info("the sound devices are as they were before rigby", .{});
+
+    return 0;
+}
+
 fn version_print(io: std.Io) error{OutputFailed}!void {
     const stdout = std.Io.File.stdout();
 
     stdout.writeStreamingAll(io, manifest.version ++ "\n") catch return error.OutputFailed;
 }
 
-fn install(storage: *Storage, init: *const std.process.Init) installer.Exit {
-    assert(init.minimal.args.vector.len > 1);
-    assert(install_seconds_max > 0);
+fn install(
+    storage: *Storage,
+    init: *const std.process.Init,
+    arguments: []const [:0]const u8,
+) installer.Exit {
+    assert(arguments.len > 1);
+    assert(std.mem.eql(u8, arguments[1], installer.argument));
 
-    const arguments = init.minimal.args.vector;
+    if (arguments.len != arguments_install) return .failed;
 
-    if (arguments.len != 4) return .failed;
-
-    const model = std.meta.stringToEnum(Model, std.mem.span(arguments[2])) orelse return .failed;
-    const folder = std.mem.span(arguments[3]);
+    const model = std.meta.stringToEnum(Model, arguments[2]) orelse return .failed;
+    const folder = arguments[3];
 
     if (!std.Io.Dir.path.isAbsolute(folder)) return .failed;
 
@@ -272,7 +291,7 @@ fn install_run(
     model: Model,
     folder: []const u8,
 ) installer.Exit {
-    assert(init.minimal.args.vector.len == 4);
+    assert(folder.len > 0);
     assert(std.Io.Dir.path.isAbsolute(folder));
 
     platform.Native.process_name_set(application_name);
@@ -416,10 +435,18 @@ fn primary(storage: *Storage, init: *const std.process.Init, options: Primary) !
     if (options.instance) |claimed| assert(claimed.lock != null);
 
     const environment = init.environ_map;
-    const settings_directory = settings_directory_find(init.io, &storage.settings);
-    const clips_directory = data_directory_find(environment, &storage.clips, clips_directory_name);
 
-    const models_directory = data_directory_find(
+    platform.Native.log_open(environment);
+
+    const settings_directory = settings_directory_find(init.io, &storage.settings);
+
+    const clips_directory = platform.Native.data_directory_find(
+        environment,
+        &storage.clips,
+        clips_directory_name,
+    );
+
+    const models_directory = platform.Native.data_directory_find(
         environment,
         &storage.models,
         models_directory_name,
@@ -443,7 +470,7 @@ fn primary(storage: *Storage, init: *const std.process.Init, options: Primary) !
             .development = development_directory,
             .directory = models_directory,
             .io = init.io,
-            .system = &system_directories,
+            .system = &platform.Native.model_directories,
         },
         .settings_directory = settings_directory,
         .show = options.show,
@@ -453,39 +480,6 @@ fn primary(storage: *Storage, init: *const std.process.Init, options: Primary) !
     defer storage.core.deinit();
 
     return storage.core.run();
-}
-
-fn data_directory_find(
-    environment: *const std.process.Environ.Map,
-    buffer: []u8,
-    name: []const u8,
-) []const u8 {
-    assert(buffer.len > application_name.len + name.len);
-    assert(name.len > 0);
-
-    if (environment.get("XDG_DATA_HOME")) |data| {
-        if (std.Io.Dir.path.isAbsolute(data)) {
-            return std.mem.print(
-                buffer,
-                "{s}/rigby/{s}",
-                .{ data, name },
-            ) catch |err| switch (err) {
-                error.NoSpaceLeft => "",
-            };
-        }
-    }
-
-    const home = environment.get("HOME") orelse return "";
-
-    if (!std.Io.Dir.path.isAbsolute(home)) return "";
-
-    return std.mem.print(
-        buffer,
-        "{s}/.local/share/rigby/{s}",
-        .{ home, name },
-    ) catch |err| switch (err) {
-        error.NoSpaceLeft => "",
-    };
 }
 
 fn settings_directory_find(io: std.Io, buffer: *[umbra.limits.path_bytes_max]u8) []const u8 {
@@ -538,10 +532,12 @@ fn instance_find(storage: *Storage, io: std.Io) ?*umbra.Instance {
 }
 
 fn service_start(io: std.Io) bool {
-    assert(std.mem.endsWith(u8, service_unit, ".service"));
-    assert(service_unit.len > ".service".len);
+    const argv = platform.Native.service_command orelse return false;
 
-    var child = service_spawn(io) catch |err| switch (err) {
+    assert(argv.len > 0);
+    assert(argv[0].len > 0);
+
+    var child = service_spawn(io, argv) catch |err| switch (err) {
         error.ServiceUnavailable => return false,
     };
 
@@ -555,11 +551,12 @@ fn service_start(io: std.Io) bool {
     };
 }
 
-fn service_spawn(io: std.Io) error{ServiceUnavailable}!std.process.Child {
-    const argv = [_][]const u8{ "systemctl", "--user", "start", service_unit };
-
+fn service_spawn(
+    io: std.Io,
+    argv: []const []const u8,
+) error{ServiceUnavailable}!std.process.Child {
     return std.process.spawn(io, .{
-        .argv = &argv,
+        .argv = argv,
         .stderr = .ignore,
         .stdin = .ignore,
         .stdout = .ignore,

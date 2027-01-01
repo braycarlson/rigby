@@ -127,6 +127,7 @@ pub const Inventory = enum {
 pub const Camera = enum {
     compressed,
     packed_only,
+    planar,
 };
 
 pub const Options = struct {
@@ -149,6 +150,7 @@ pub const frame_height: u32 = 48;
 pub const frame_width: u32 = 64;
 pub const interval: Interval = .{ .numerator = 1, .denominator = 30 };
 pub const loopback_path = "/dev/video10";
+pub const planar_bytes: u32 = luma_bytes + @divExact(luma_bytes, 2);
 pub const script_count_max: u32 = 64;
 
 pub const modes_scripted = [_]Mode{
@@ -161,11 +163,16 @@ pub const modes_compressed = [_]Mode{
     .{ .format = .mjpeg, .height = frame_height, .interval = interval, .width = frame_width },
 };
 
+pub const modes_planar = [_]Mode{
+    .{ .format = .nv12, .height = frame_height, .interval = interval, .width = frame_width },
+};
+
 pub const compressed_frame = @embedFile("../jpeg/fixtures/testsrc_422_64x48.jpg");
 pub const still_pair = [4]u8{ 40, 128, 40, 128 };
 const comment_header = [4]u8{ 0xFF, 0xFE, 0x00, 0x06 };
 const comment_bytes: u32 = comment_header.len + @sizeOf(u32);
 const compressed_length: u32 = compressed_frame.len + comment_bytes;
+const luma_bytes: u32 = frame_width * frame_height;
 const start_of_image = [2]u8{ 0xFF, 0xD8 };
 const still_tag: u32 = std.math.maxInt(u32);
 
@@ -173,6 +180,7 @@ comptime {
     assert(call_count == 20);
     assert(frame_bytes % 4 == 0);
     assert(modes_scripted.len <= interface.mode_count_max);
+    assert(planar_bytes <= frame_bytes);
     assert(compressed_length <= frame_bytes);
     assert(std.mem.eql(u8, compressed_frame[0..start_of_image.len], &start_of_image));
     assert(std.mem.readInt(u16, comment_header[2..4], .big) == comment_bytes - 2);
@@ -288,6 +296,7 @@ pub fn camera_modes(fake: *Fake, modes: *Modes) DeviceError!void {
     switch (fake.camera) {
         .compressed => modes.push_slice_assume_capacity(&modes_compressed),
         .packed_only => modes.push_slice_assume_capacity(&modes_scripted),
+        .planar => modes.push_slice_assume_capacity(&modes_planar),
     }
 }
 
@@ -298,6 +307,7 @@ pub fn camera_start(fake: *Fake, mode: *const Mode) DeviceError!void {
     switch (fake.camera) {
         .compressed => assert(mode.format == .mjpeg),
         .packed_only => assert(mode.format == .yuyv),
+        .planar => assert(mode.format == .nv12),
     }
 
     fake.record(.camera_start);
@@ -333,6 +343,7 @@ pub fn camera_take(fake: *Fake) DeviceError!Take {
     const length = switch (fake.camera) {
         .compressed => fake.compressed_write(index, if (still) still_tag else sequence),
         .packed_only => fake.packed_write(index, still),
+        .planar => fake.planar_write(index, still),
     };
 
     fake.outstanding[index] = true;
@@ -574,6 +585,26 @@ fn packed_write(fake: *Fake, index: usize, still: bool) u32 {
     }
 
     return frame_bytes;
+}
+
+fn planar_write(fake: *Fake, index: usize, still: bool) u32 {
+    assert(index < interface.buffer_count);
+    assert(fake.sequence < still_tag);
+
+    const storage = fake.storage[index][0..planar_bytes];
+
+    if (still) {
+        @memset(storage[0..luma_bytes], still_pair[0]);
+        @memset(storage[luma_bytes..], still_pair[1]);
+
+        return planar_bytes;
+    }
+
+    for (storage, 0..) |*byte, offset| {
+        byte.* = pattern_byte(.{ .offset = @intCast(offset), .sequence = fake.sequence });
+    }
+
+    return planar_bytes;
 }
 
 fn record(fake: *Fake, call: Call) void {

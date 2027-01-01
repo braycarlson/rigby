@@ -4,12 +4,14 @@ const mantra = @import("mantra");
 const Tune = @import("melos").Tune;
 
 const chain_module = @import("chain.zig");
+const platform = @import("../platform.zig");
 const Strip = @import("strip.zig");
 const Voice = @import("voice.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.audio);
 
+const Coverage = platform.interface.Coverage;
 const Device = mantra.Device;
 const Direction = mantra.Direction;
 const Module = mantra.Module;
@@ -85,7 +87,6 @@ pub const microphone_source = "rigby_microphone";
 pub const speaker_sink = "rigby_speaker";
 const endpoint_count = @typeInfo(Endpoint).@"enum".field_names.len;
 const endpoint_prefix = "rigby_";
-const monitor_suffix = ".monitor";
 const microphone_monitor = microphone_sink ++ monitor_suffix;
 const reads_max: u32 = 64;
 const reference_name_bytes_max: u32 = mantra.limits.id_bytes_max;
@@ -98,6 +99,10 @@ const speaker_format = " rate=48000 channels=1 format=float32le";
 const speaker_monitor = speaker_sink ++ monitor_suffix;
 const microphone_format = " rate=48000 channels=2 format=float32le";
 const voice_bits_used: u6 = 64 - @bitSizeOf(@FieldType(Voice.Controls, "padding"));
+
+pub const effect_microphone_suffix = ".microphone";
+pub const effect_speaker_suffix = ".speaker";
+pub const monitor_suffix = ".monitor";
 
 const endpoints = [endpoint_count]Virtual{
     .{
@@ -155,14 +160,17 @@ pub fn PipelineType(comptime Backend: type) type {
     comptime assert(@hasDecl(Backend, "Mixer"));
 
     return struct {
-        chosen: Device.Id,
+        chosen: [route_count]Device.Id,
+        coverage: std.atomic.Value(u8),
         defaults_owned: std.atomic.Value(u8),
         devices: Device.List,
+        effect_name: [reference_name_bytes_max]u8,
         loaded: [endpoint_count]?Module,
         mixer: Backend.Mixer,
         mixer_options: Backend.Mixer.Options,
         monitor_device: Device.Id,
         monitor_stream: ?Stream.Handle,
+        opened: [route_count]Device.Id,
         paths: [route_count]Path,
         preferred: [route_count]?Device.Id,
         reference_device: Device.Id,
@@ -178,6 +186,7 @@ pub fn PipelineType(comptime Backend: type) type {
 
         const Pipeline = @This();
         const Chain = chain_module.ChainType(Backend);
+        const endpoints_virtual = Backend.Mixer.capabilities.modules;
 
         pub const Error = mantra.Error || error{WaitFailed};
 
@@ -238,6 +247,7 @@ pub fn PipelineType(comptime Backend: type) type {
 
             try pipeline.waiter.init();
 
+            pipeline.coverage = .init(@backingInt(Coverage.unknown));
             pipeline.defaults_owned = .init(@bitCast(Defaults.none));
             pipeline.loaded = @splat(null);
             pipeline.mixer_options = options.mixer;
@@ -410,6 +420,14 @@ pub fn PipelineType(comptime Backend: type) type {
             pipeline.waiter.wake();
         }
 
+        pub fn refresh(pipeline: *Pipeline) void {
+            assert(pipeline.paths.len == route_count);
+            assert(!pipeline.requests.stop.load(.acquire));
+
+            pipeline.requests.states_changed.store(true, .release);
+            pipeline.waiter.wake();
+        }
+
         pub fn monitoring(pipeline: *const Pipeline) bool {
             assert(pipeline.paths.len == route_count);
             assert(route_count == 2);
@@ -434,6 +452,15 @@ pub fn PipelineType(comptime Backend: type) type {
 
             pipeline.requests.claims[@backingInt(route)].store(@backingInt(claim), .release);
             pipeline.waiter.wake();
+        }
+
+        pub fn microphone_coverage(pipeline: *const Pipeline) Coverage {
+            const result = pipeline.coverage.load(.acquire);
+
+            assert(result <= @backingInt(Coverage.refused));
+            if (endpoints_virtual) assert(result == @backingInt(Coverage.unknown));
+
+            return @fromBackingInt(result);
         }
 
         pub fn defaults(pipeline: *const Pipeline) Defaults {
@@ -535,12 +562,9 @@ pub fn PipelineType(comptime Backend: type) type {
 
             try pipeline.defaults_refresh();
 
-            errdefer pipeline.endpoints_unload();
+            errdefer if (endpoints_virtual) pipeline.endpoints_unload();
 
-            try pipeline.endpoint_load(.microphone_sink);
-            try pipeline.endpoint_load(.microphone_source);
-
-            if (pipeline.settings.speaker_noise_removal) try pipeline.endpoint_load(.speaker_sink);
+            if (endpoints_virtual) try pipeline.endpoints_load();
 
             try pipeline.mixer.subscribe(Pipeline, pipeline, event_handle);
 
@@ -553,10 +577,17 @@ pub fn PipelineType(comptime Backend: type) type {
         pub fn detach(pipeline: *Pipeline) void {
             assert(pipeline.mixer.is_subscribed());
 
+            if (!endpoints_virtual) {
+                if (pipeline.requests.stop.load(.acquire)) pipeline.mixer.leave();
+            }
+
             pipeline.path_close(.microphone);
             pipeline.path_close(.speaker);
             pipeline.mixer.unsubscribe();
-            pipeline.endpoints_unload();
+
+            if (endpoints_virtual) pipeline.endpoints_unload();
+
+            pipeline.coverage.store(@backingInt(Coverage.unknown), .release);
             pipeline.defaults_owned.store(@bitCast(Defaults.none), .release);
             pipeline.routes_wanted.store(0, .release);
 
@@ -597,7 +628,7 @@ pub fn PipelineType(comptime Backend: type) type {
                 try pipeline.reference_refresh();
             }
 
-            try pipeline.claims_apply();
+            if (endpoints_virtual) try pipeline.claims_apply();
 
             if (pipeline.requests.defaults_changed.swap(false, .acq_rel)) {
                 try pipeline.defaults_refresh();
@@ -698,11 +729,13 @@ pub fn PipelineType(comptime Backend: type) type {
 
             if (settings.speaker_noise_removal == speaker_before) return;
 
-            if (settings.speaker_noise_removal) {
-                try pipeline.endpoint_load(.speaker_sink);
-            } else {
-                pipeline.path_close(.speaker);
-                pipeline.endpoint_unload(.speaker_sink);
+            if (endpoints_virtual) {
+                if (settings.speaker_noise_removal) {
+                    try pipeline.endpoint_load(.speaker_sink);
+                } else {
+                    pipeline.path_close(.speaker);
+                    pipeline.endpoint_unload(.speaker_sink);
+                }
             }
 
             pipeline.requests.states_changed.store(true, .release);
@@ -712,6 +745,8 @@ pub fn PipelineType(comptime Backend: type) type {
 
         fn states_refresh(pipeline: *Pipeline) Error!void {
             assert(pipeline.mixer.is_subscribed());
+
+            if (!endpoints_virtual) return pipeline.effects_refresh();
 
             var wanted_count: u32 = 0;
 
@@ -735,6 +770,139 @@ pub fn PipelineType(comptime Backend: type) type {
             assert(wanted_count <= route_count);
         }
 
+        fn effects_refresh(pipeline: *Pipeline) Error!void {
+            comptime assert(!endpoints_virtual);
+
+            assert(pipeline.mixer.is_subscribed());
+
+            pipeline.mixer.cover(.capture);
+
+            if (pipeline.settings.speaker_noise_removal) pipeline.mixer.cover(.render);
+
+            const coverage = pipeline.mixer.coverage(.capture);
+
+            pipeline.coverage.store(@backingInt(coverage), .release);
+
+            const microphone = try pipeline.effect_microphone_refresh();
+            const speaker = try pipeline.effect_speaker_refresh();
+            const wanted_count = @as(u32, @intFromBool(microphone)) + @intFromBool(speaker);
+
+            pipeline.routes_wanted.store(wanted_count, .release);
+
+            assert(wanted_count <= route_count);
+        }
+
+        fn effect_microphone_refresh(pipeline: *Pipeline) Error!bool {
+            const chosen = &pipeline.chosen[@backingInt(Route.microphone)];
+            const own = pipeline.microphone_requested();
+
+            if (!own) pipeline.mixer.hold_end();
+
+            if (try pipeline.effect_find(.microphone)) {
+                pipeline.mixer.hold_end();
+                try pipeline.effect_follow(.microphone, true);
+
+                return true;
+            }
+
+            const wanted = own and try pipeline.device_real(.microphone, chosen);
+
+            if (wanted) pipeline.mixer.hold(chosen);
+
+            const running = wanted and try pipeline.effect_running(chosen);
+
+            try pipeline.effect_follow(.microphone, running);
+
+            return wanted;
+        }
+
+        fn effect_speaker_refresh(pipeline: *Pipeline) Error!bool {
+            const chosen = &pipeline.chosen[@backingInt(Route.speaker)];
+            const found = try pipeline.effect_find(.speaker);
+            const wanted = found and pipeline.settings.speaker_noise_removal;
+
+            if (found) {
+                if (!wanted) pipeline.mixer.decline(chosen);
+            }
+
+            try pipeline.effect_follow(.speaker, wanted);
+
+            return wanted;
+        }
+
+        fn effect_find(pipeline: *Pipeline, route: Route) Error!bool {
+            const direction = endpoints[@backingInt(endpoint_of(route))].direction;
+            const path = &pipeline.paths[@backingInt(route)];
+            const opened = &pipeline.opened[@backingInt(route)];
+            var default: Device.Id = undefined;
+            var found: ?Device.Id = null;
+            var rank_best: u32 = 0;
+
+            const default_known = try pipeline.default_current(direction, &default);
+
+            pipeline.devices.clear();
+            try pipeline.mixer.enumerate(&pipeline.devices, direction);
+
+            for (pipeline.devices.slice()) |*device| {
+                if (pipeline.mixer.is_held(&device.id)) continue;
+                if (!try pipeline.effect_running(&device.id)) continue;
+
+                const is_default = default_known and device.id.eql(&default);
+                const is_opened = path.input != null and device.id.eql(opened);
+                const rank: u32 = if (is_opened) 3 else if (is_default) 2 else 1;
+
+                if (rank <= rank_best) {
+                    pipeline.mixer.decline(&device.id);
+
+                    continue;
+                }
+
+                if (found) |*id| pipeline.mixer.decline(id);
+
+                found = device.id;
+                rank_best = rank;
+            }
+
+            pipeline.chosen[@backingInt(route)] = found orelse return false;
+
+            return true;
+        }
+
+        fn effect_follow(pipeline: *Pipeline, route: Route, running: bool) Error!void {
+            const path = &pipeline.paths[@backingInt(route)];
+
+            assert(pipeline.mixer.is_subscribed());
+
+            if (path.input != null) {
+                const opened = &pipeline.opened[@backingInt(route)];
+
+                if (running) {
+                    if (opened.eql(&pipeline.chosen[@backingInt(route)])) return;
+                }
+
+                pipeline.mixer.decline(opened);
+                pipeline.path_close(route);
+            }
+
+            if (running) try pipeline.path_open(route);
+
+            assert(running or path.input == null);
+        }
+
+        fn effect_running(pipeline: *Pipeline, id: *const Device.Id) Error!bool {
+            comptime assert(!endpoints_virtual);
+
+            assert(id.is_valid());
+
+            return try pipeline.mixer.get_state(id) == .running;
+        }
+
+        fn microphone_requested(pipeline: *const Pipeline) bool {
+            if (pipeline.requests.meter.load(.acquire)) return true;
+
+            return pipeline.requests.monitor.load(.acquire);
+        }
+
         fn route_wanted(pipeline: *Pipeline, route: Route) Error!bool {
             assert(pipeline.mixer.is_subscribed());
 
@@ -745,8 +913,7 @@ pub fn PipelineType(comptime Backend: type) type {
             }
 
             if (route == .microphone) {
-                if (pipeline.requests.meter.load(.acquire)) return true;
-                if (pipeline.requests.monitor.load(.acquire)) return true;
+                if (pipeline.microphone_requested()) return true;
             }
 
             const virtual = &endpoints[@backingInt(gate)];
@@ -768,10 +935,10 @@ pub fn PipelineType(comptime Backend: type) type {
             assert(path.input == null);
             assert(path.output == null);
 
-            if (!try pipeline.device_choose(route)) {
-                log.warn("no device is available for the {t}", .{route});
-
-                return;
+            if (endpoints_virtual) {
+                if (!try pipeline.device_choose(route)) {
+                    return log.warn("no device is available for the {t}", .{route});
+                }
             }
 
             const ends = pipeline.ends_of(route);
@@ -797,6 +964,7 @@ pub fn PipelineType(comptime Backend: type) type {
 
             path.input = input;
             path.output = output;
+            pipeline.opened[@backingInt(route)] = pipeline.chosen[@backingInt(route)];
 
             log.info("the {t} runs from {s} to {s}", .{ route, ends.input, ends.output });
 
@@ -1079,24 +1247,41 @@ pub fn PipelineType(comptime Backend: type) type {
             };
         }
 
-        fn ends_of(pipeline: *const Pipeline, route: Route) Ends {
-            assert(pipeline.chosen.is_valid());
-            assert(!endpoint_owned(pipeline.chosen.slice()));
+        fn ends_of(pipeline: *Pipeline, route: Route) Ends {
+            const chosen = &pipeline.chosen[@backingInt(route)];
+            const device = chosen.slice();
 
-            const chosen = pipeline.chosen.slice();
+            assert(chosen.is_valid());
+            assert(!endpoint_owned(device));
+
+            if (!endpoints_virtual) {
+                const parts: NameParts = .{
+                    .device = device,
+                    .suffix = switch (route) {
+                        .microphone => effect_microphone_suffix,
+                        .speaker => effect_speaker_suffix,
+                    },
+                };
+
+                const name = name_join(&pipeline.effect_name, &parts) orelse device;
+
+                return .{ .input = name, .output = name };
+            }
 
             return switch (route) {
-                .microphone => .{ .input = chosen, .output = microphone_sink },
-                .speaker => .{ .input = speaker_monitor, .output = chosen },
+                .microphone => .{ .input = device, .output = microphone_sink },
+                .speaker => .{ .input = speaker_monitor, .output = device },
             };
         }
 
         fn device_choose(pipeline: *Pipeline, route: Route) Error!bool {
             assert(@backingInt(route) < route_count);
 
-            if (!try pipeline.device_real(route, &pipeline.chosen)) return false;
+            const chosen = &pipeline.chosen[@backingInt(route)];
 
-            assert(!endpoint_owned(pipeline.chosen.slice()));
+            if (!try pipeline.device_real(route, chosen)) return false;
+
+            assert(!endpoint_owned(chosen.slice()));
 
             return true;
         }
@@ -1257,6 +1442,15 @@ pub fn PipelineType(comptime Backend: type) type {
             pipeline.requests.defaults_changed.store(true, .release);
         }
 
+        fn endpoints_load(pipeline: *Pipeline) Error!void {
+            for (pipeline.loaded) |module| assert(module == null);
+
+            try pipeline.endpoint_load(.microphone_sink);
+            try pipeline.endpoint_load(.microphone_source);
+
+            if (pipeline.settings.speaker_noise_removal) try pipeline.endpoint_load(.speaker_sink);
+        }
+
         fn endpoint_load(pipeline: *Pipeline, endpoint: Endpoint) Error!void {
             const slot = &pipeline.loaded[@backingInt(endpoint)];
             const virtual = &endpoints[@backingInt(endpoint)];
@@ -1383,19 +1577,34 @@ fn monitor_of(sink: *const Device.Id, source: *Device.Id) mantra.Error!bool {
     assert(sink.is_valid());
     assert(sink.direction == .render);
 
+    const parts: NameParts = .{ .device = sink.slice(), .suffix = monitor_suffix };
     var bytes: [reference_name_bytes_max]u8 = undefined;
-    const length = sink.slice().len + monitor_suffix.len;
+    const name = name_join(&bytes, &parts) orelse return false;
 
-    if (length > bytes.len) return false;
-
-    @memcpy(bytes[0..sink.slice().len], sink.slice());
-    @memcpy(bytes[sink.slice().len..length], monitor_suffix);
-
-    source.* = try Device.Id.init(.capture, bytes[0..length]);
+    source.* = try Device.Id.init(.capture, name);
 
     assert(source.is_valid());
 
     return true;
+}
+
+const NameParts = struct {
+    device: []const u8,
+    suffix: []const u8,
+};
+
+fn name_join(buffer: *[reference_name_bytes_max]u8, parts: *const NameParts) ?[]const u8 {
+    assert(parts.device.len > 0);
+    assert(parts.suffix.len > 0);
+
+    const length = parts.device.len + parts.suffix.len;
+
+    if (length > buffer.len) return null;
+
+    @memcpy(buffer[0..parts.device.len], parts.device);
+    @memcpy(buffer[parts.device.len..length], parts.suffix);
+
+    return buffer[0..length];
 }
 
 fn endpoint_owned(name: []const u8) bool {

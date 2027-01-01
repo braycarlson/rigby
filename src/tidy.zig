@@ -18,11 +18,14 @@ const test_registries = [_][]const u8{
     "src/tidy.zig",
     "src/timing_tests.zig",
     "src/unit_tests.zig",
+    "src/windows_tests.zig",
 };
 
 const entry_points = [_][]const u8{
     "bench.zig",
+    "camera_library.zig",
     "device_tests.zig",
+    "effect_library.zig",
     "evaluation.zig",
     "fake_tests.zig",
     "fuzz_tests.zig",
@@ -34,10 +37,13 @@ const entry_points = [_][]const u8{
     "tidy.zig",
     "timing_tests.zig",
     "unit_tests.zig",
+    "windows_tests.zig",
 };
 
 const boundary_exempt = [_][]const u8{
+    "camera_library.zig",
     "device_tests.zig",
+    "effect_library.zig",
     "fake_tests.zig",
     "fuzz_tests.zig",
     "gpu_tests.zig",
@@ -45,6 +51,7 @@ const boundary_exempt = [_][]const u8{
     "model_tests.zig",
     "timing_tests.zig",
     "unit_tests.zig",
+    "windows_tests.zig",
 };
 
 const platform_selector_path = "src/plat" ++ "form.zig";

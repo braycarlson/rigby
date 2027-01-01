@@ -48,7 +48,7 @@ pub const Start = struct {
     appearance: settings_module.Appearance,
     collapsed: u8,
     geometry: ?Geometry,
-    preview_descriptor: i32,
+    preview_descriptor: u64,
     preview_hidden: bool,
     preview_size: u64,
     token: Token,

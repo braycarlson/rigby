@@ -29,6 +29,7 @@ comptime {
     _ = @import("audio/isolator/vector.zig");
     _ = @import("audio/meter.zig");
     _ = @import("audio/pipeline.zig");
+    _ = @import("audio/rate_converter.zig");
     _ = @import("audio/resampler.zig");
     _ = @import("audio/splitter.zig");
     _ = @import("audio/strip.zig");
@@ -44,6 +45,10 @@ comptime {
     _ = @import("choices.zig");
     _ = @import("clip_library.zig");
     _ = @import("debounce.zig");
+    _ = @import("duplex.zig");
+    _ = @import("effect_link.zig");
+    _ = @import("effect_mixer.zig");
+    _ = @import("effect_slots.zig");
     _ = @import("effects.zig");
     _ = @import("emoji.zig");
     _ = @import("engine/anchors.zig");
@@ -92,6 +97,7 @@ comptime {
     _ = @import("face/skin_smoothing.zig");
     _ = @import("face/style.zig");
     _ = @import("face/tracker.zig");
+    _ = @import("frame_mailbox.zig");
     _ = @import("fuzz_tests.zig");
     _ = @import("gpu_process.zig");
     _ = @import("grade.zig");
@@ -112,6 +118,7 @@ comptime {
     _ = @import("modals.zig");
     _ = @import("model.zig");
     _ = @import("model_store.zig");
+    _ = @import("nv12.zig");
     _ = @import("overlay.zig");
     _ = @import("performance.zig");
     _ = @import("picture.zig");
@@ -129,6 +136,7 @@ comptime {
     _ = @import("screen.zig");
     _ = @import("screen_state.zig");
     _ = @import("settings.zig");
+    _ = @import("slot_exchange.zig");
     _ = @import("shutter.zig");
     _ = @import("snapshot.zig");
     _ = @import("subject.zig");

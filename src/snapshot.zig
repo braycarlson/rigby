@@ -13,6 +13,7 @@ const settings_module = @import("settings.zig");
 
 const assert = std.debug.assert;
 
+const Coverage = platform.interface.Coverage;
 const Mode = platform.interface.Mode;
 
 pub const Snapshot = struct {
@@ -25,6 +26,7 @@ pub const Snapshot = struct {
     choices_applied: u64,
     clips: Clips,
     conversion: audio.Converter.Status,
+    coverage: Coverage,
     defaults: audio.pipeline.Defaults,
     generation: u64,
     gestures_taught: [Hand.Gesture.slot_count]bool,
@@ -57,6 +59,7 @@ pub const Snapshot = struct {
         .choices_applied = 0,
         .clips = .empty,
         .conversion = .off,
+        .coverage = .unknown,
         .defaults = .none,
         .generation = 0,
         .gestures_taught = @splat(false),
@@ -153,6 +156,7 @@ pub const Statuses = struct {
     avatar_image: Image,
     avatar_photo: Image,
     conversion: audio.Converter.Status,
+    coverage: Coverage,
     image: Image,
 
     pub const initial: Statuses = .of(&Snapshot.initial);
@@ -165,6 +169,7 @@ pub const Statuses = struct {
             .avatar_image = snapshot.avatar_image,
             .avatar_photo = snapshot.avatar_photo,
             .conversion = snapshot.conversion,
+            .coverage = snapshot.coverage,
             .image = snapshot.image,
         };
     }
@@ -202,6 +207,14 @@ pub const Statuses = struct {
             }
         }
 
+        if (current.coverage != noted.coverage) {
+            switch (current.coverage) {
+                .blocked => result = .microphone_blocked,
+                .covered, .unknown => {},
+                .refused => result = .microphone_refused,
+            }
+        }
+
         assert(result == null or !std.meta.eql(noted.*, current));
 
         noted.* = current;
@@ -218,12 +231,14 @@ pub const Note = enum {
     conversion_failed,
     conversion_slow,
     image_failed,
+    microphone_blocked,
+    microphone_refused,
     photo_face_missing,
     photo_failed,
 
     pub fn kind(note: Note) Message.Kind {
         assert(@backingInt(note) <= @backingInt(Note.photo_failed));
-        assert(@typeInfo(Note).@"enum".field_names.len == 9);
+        assert(@typeInfo(Note).@"enum".field_names.len == 11);
 
         return switch (note) {
             .clip_missing => .information,
@@ -233,6 +248,8 @@ pub const Note = enum {
             .conversion_failed,
             .conversion_slow,
             .image_failed,
+            .microphone_blocked,
+            .microphone_refused,
             .photo_face_missing,
             .photo_failed,
             => .failure,
@@ -422,28 +439,54 @@ pub fn text_valid(comptime Buffer: type, buffer: *const Buffer) bool {
 }
 
 pub fn resolutions_of(modes: []const Mode, resolutions: *[resolutions_max]pipeline.Extent) u32 {
-    assert(modes.len <= 64);
+    assert(modes.len <= platform.interface.mode_count_max);
     assert(resolutions.len == resolutions_max);
 
     var count: u32 = 0;
 
+    const fast = for (modes) |*mode| {
+        if (pipeline.mode_fast(mode)) break true;
+    } else false;
+
     for (modes) |*mode| {
-        if (!pipeline.mode_supported(mode)) continue;
+        const listed = if (fast) pipeline.mode_fast(mode) else pipeline.mode_supported(mode);
+
+        if (!listed) continue;
 
         const extent: pipeline.Extent = .{ .height = mode.height, .width = mode.width };
 
         if (extent_seen(resolutions[0..count], extent)) continue;
-        if (count == resolutions_max) break;
 
-        resolutions[count] = extent;
-        count += 1;
+        count = extent_insert(resolutions, count, extent);
     }
-
-    std.mem.sort(pipeline.Extent, resolutions[0..count], {}, extent_larger);
 
     assert(count <= resolutions_max);
 
     return count;
+}
+
+fn extent_insert(
+    extents: *[resolutions_max]pipeline.Extent,
+    count: u32,
+    extent: pipeline.Extent,
+) u32 {
+    assert(count <= resolutions_max);
+    assert(!extent_seen(extents[0..count], extent));
+
+    const index = for (extents[0..count], 0..) |other, index| {
+        if (extent_rank(extent) > extent_rank(other)) break index;
+    } else count;
+
+    if (index == resolutions_max) return count;
+
+    const result = @min(count + 1, resolutions_max);
+
+    @memmove(extents[index + 1 .. result], extents[index .. result - 1]);
+    extents[index] = extent;
+
+    assert(result >= count);
+
+    return result;
 }
 
 fn extent_seen(extents: []const pipeline.Extent, extent: pipeline.Extent) bool {
@@ -458,18 +501,13 @@ fn extent_seen(extents: []const pipeline.Extent, extent: pipeline.Extent) bool {
     return false;
 }
 
-fn extent_larger(context: void, first: pipeline.Extent, second: pipeline.Extent) bool {
-    assert(first.width > 0);
-    assert(second.width > 0);
+fn extent_rank(extent: pipeline.Extent) u128 {
+    assert(extent.height > 0);
+    assert(extent.width > 0);
 
-    _ = context;
+    const area = @as(u64, extent.width) * extent.height;
 
-    const area_first = @as(u64, first.width) * first.height;
-    const area_second = @as(u64, second.width) * second.height;
-
-    if (area_first != area_second) return area_first > area_second;
-
-    return first.width > second.width;
+    return @as(u128, area) << 32 | extent.width;
 }
 
 const testing = std.testing;
@@ -520,17 +558,64 @@ test "resolutions are distinct supported extents, largest first" {
     try testing.expectEqual(@as(u32, 640), resolutions[2].width);
 }
 
+test "every listed resolution is one that choosing it gives, and the largest are listed" {
+    const formats = [_]platform.interface.Fourcc{ .mjpeg, .nv12, .yuyv };
+    var prng = std.Random.DefaultPrng.init(testing.random_seed);
+    const random = prng.random();
+
+    for (0..512) |_| {
+        var modes: platform.interface.Modes = .empty;
+
+        for (0..random.intRangeAtMost(u32, 1, 60)) |_| {
+            modes.push_slot_assume_capacity().* = .{
+                .format = formats[random.uintLessThan(u32, formats.len)],
+                .height = random.intRangeAtMost(u32, 1, 9) * 120,
+                .interval = .{ .denominator = random.intRangeAtMost(u32, 5, 60), .numerator = 1 },
+                .width = random.intRangeAtMost(u32, 1, 8) * 160,
+            };
+        }
+
+        var resolutions: [resolutions_max]pipeline.Extent = undefined;
+        const listed = resolutions[0..resolutions_of(modes.slice(), &resolutions)];
+
+        try testing.expect(listed.len > 0);
+
+        for (listed) |extent| {
+            const chosen = pipeline.mode_choose(&modes, extent).?;
+
+            try testing.expectEqual(extent.width, chosen.width);
+            try testing.expectEqual(extent.height, chosen.height);
+        }
+
+        for (modes.slice()) |*mode| {
+            const extent: pipeline.Extent = .{ .height = mode.height, .width = mode.width };
+            const chosen = pipeline.mode_choose(&modes, extent).?;
+
+            if (chosen.width != extent.width) continue;
+            if (chosen.height != extent.height) continue;
+            if (extent_seen(listed, extent)) continue;
+
+            const smallest = listed[listed.len - 1];
+
+            try testing.expect(listed.len == resolutions_max);
+            try testing.expect(mode.width * mode.height <= smallest.width * smallest.height);
+        }
+    }
+}
+
 test "a status raises its note once, on the change into it, never while it stays" {
     const images = std.enums.values(Image);
     const conversions = std.enums.values(audio.Converter.Status);
+    const coverages = std.enums.values(Coverage);
 
     for (images) |image| {
         for (images) |photo| {
-            for (conversions) |conversion| {
+            for (conversions, 0..) |conversion, index| {
                 const statuses: Statuses = .{
                     .avatar_image = image,
                     .avatar_photo = photo,
                     .conversion = conversion,
+                    .coverage = coverages[index % coverages.len],
                     .image = image,
                 };
 
@@ -563,6 +648,22 @@ test "a status raises its note once, on the change into it, never while it stays
         current.conversion = case.conversion;
 
         try testing.expectEqual(case.note, noted.observe(current));
+        try testing.expectEqual(@as(?Note, null), noted.observe(current));
+    }
+
+    for (coverages) |coverage| {
+        const note: ?Note = switch (coverage) {
+            .blocked => .microphone_blocked,
+            .covered, .unknown => null,
+            .refused => .microphone_refused,
+        };
+
+        var noted = Statuses.initial;
+        var current = Statuses.initial;
+
+        current.coverage = coverage;
+
+        try testing.expectEqual(note, noted.observe(current));
         try testing.expectEqual(@as(?Note, null), noted.observe(current));
     }
 
@@ -603,7 +704,7 @@ test "the clip list follows the library, and the chosen clip falls back to the f
     for (library.entries[0..names.len], names, groups, 0..) |*entry, name, group, index| {
         entry.* = .{
             .group = group,
-            .inode = index,
+            .inode = @intCast(index),
             .label = .empty,
             .modified = 0,
             .name = .empty,

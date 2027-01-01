@@ -1,10 +1,13 @@
 const std = @import("std");
 
+const platform = @import("../platform.zig");
+
 const assert = std.debug.assert;
 const log = std.log.scoped(.cuda);
 
 pub const Address = u64;
 pub const Handle = u64;
+pub const Library = platform.Native.Library;
 pub const Result = i32;
 
 pub const Error = error{
@@ -206,7 +209,7 @@ const symbols = [_]Symbol{
     .{ .field = "stream_synchronize", .name = "cuStreamSynchronize" },
 };
 
-pub const library_name = "libcuda.so.1";
+pub const library_name = platform.Native.cuda_library_name;
 pub const scheduling_mask: u32 = 0x07;
 
 comptime {
@@ -251,11 +254,11 @@ pub fn probe() bool {
     return capability >= capability_min;
 }
 
-pub fn library_open() error{DriverMissing}!std.DynLib {
-    return std.DynLib.open(library_name) catch return error.DriverMissing;
+pub fn library_open() error{DriverMissing}!Library {
+    return Library.open(library_name) catch return error.DriverMissing;
 }
 
-pub fn load(library: *std.DynLib) Error!Driver {
+pub fn load(library: *Library) Error!Driver {
     assert(symbols.len > 0);
     assert(symbols.len < 64);
     assert(library_name.len > 0);

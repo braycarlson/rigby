@@ -1240,7 +1240,7 @@ test "a voice clip pick names the clip it shows, and a stale or missing pick is 
     for (library.entries[0..names.len], names, 0..) |*entry, name, index| {
         entry.* = .{
             .group = 0,
-            .inode = index,
+            .inode = @intCast(index),
             .label = .empty,
             .modified = 0,
             .name = .empty,
